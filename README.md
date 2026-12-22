@@ -185,7 +185,7 @@ npm run build                                           # installer in target/re
 
 ### Releases
 
-Publishing a GitHub Release with a tag such as `v1.0.0` runs [`build-windows.yml`](.github/workflows/build-windows.yml), which sets that version in every manifest, tests, builds the installer and attaches `FlowAxis-Setup.exe`, `FlowAxis-<version>-x64-setup.exe` and `SHA256SUMS.txt` to the release.
+Publishing a GitHub Release with a tag such as `v0.1.0` runs [`build-windows.yml`](.github/workflows/build-windows.yml), which sets that version in every manifest, tests, builds the installer and attaches `FlowAxis-Setup.exe`, `FlowAxis-<version>-x64-setup.exe` and `SHA256SUMS.txt` to the release.
 
 The installer is not code-signed yet, so Windows SmartScreen may ask for confirmation (*More info → Run anyway*).
 

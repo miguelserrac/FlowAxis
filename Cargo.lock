@@ -1004,7 +1004,7 @@ dependencies = [
 
 [[package]]
 name = "flowaxis"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "flowaxis-core",
  "flowaxis-mcp",
@@ -1020,7 +1020,7 @@ dependencies = [
 
 [[package]]
 name = "flowaxis-core"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "libm",
  "ordered-float",
@@ -1036,7 +1036,7 @@ dependencies = [
 
 [[package]]
 name = "flowaxis-mcp"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "axum",
  "bytes",

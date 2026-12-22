@@ -5,7 +5,7 @@ All notable changes to FlowAxis are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.0.0] - 2026-12-22
+## [0.1.0] - 2026-12-22
 
 First public release.
 
@@ -21,4 +21,4 @@ First public release.
 - Local **MCP server** (Streamable HTTP on `127.0.0.1` and stdio through `--mcp-bridge`) with 16 typed tools, live changes in the workspace and *Undo MCP*.
 - Spanish and English interface, dark and light themes, four accent colors, `.flowaxis` project files and session recovery.
 
-[1.0.0]: https://github.com/miguelserrac/FlowAxis/releases/tag/v1.0.0
+[0.1.0]: https://github.com/miguelserrac/FlowAxis/releases/tag/v0.1.0

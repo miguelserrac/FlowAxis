@@ -1,7 +1,7 @@
 {
   "name": "flowaxis",
   "private": true,
-  "version": "1.0.0",
+  "version": "0.1.0",
   "description": "FlowAxis: visual discrete-event simulation, queueing theory and operational flows",
   "author": "Miguel Serra Cortés <miseco.usa@gmail.com>",
   "license": "MIT",
