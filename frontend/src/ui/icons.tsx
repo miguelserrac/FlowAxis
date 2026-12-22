@@ -1,0 +1,85 @@
+// Line icons on a 16 px grid.
+
+const PATHS = {
+  studio: "M2.5 4.5h4v3h-4zM9.5 2.5h4v3h-4zM9.5 10.5h4v3h-4zM6.5 6c1.8 0 1.2-2 3-2M6.5 6c2 0 1 6 3 6",
+  monte_carlo: "M2 13.5h12M3.5 13.5V10M6 13.5V6.5M8.5 13.5V3M11 13.5V7.5M13 13.5V11",
+  compare: "M8 2v12M3 5h2.5M3 8h2.5M3 11h2.5M10.5 5H13M10.5 8h1.5M10.5 11H13",
+  optimize: "M2.5 2.5v11h11M4.5 5c.5 4 3 6 8 6.2M6 4.2h.01M9.5 5.5h.01M12 4h.01M10.5 8h.01",
+  resources: "M2.5 3.5h11v10h-11zM2.5 6.5h11M5.5 2v2.5M10.5 2v2.5M5 9h1.5M8.5 9H11M5 11.3h3",
+  settings: "M2.5 4.5h7M12.5 4.5h1M2.5 11.5h1M6.5 11.5h7M11 3a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3zM5 10a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3z",
+  source: "M2.5 8h7M7 5l3 3-3 3M13 3v10",
+  sink: "M3 3v10M5.5 8h7M10 5l3 3-3 3",
+  queue: "M2.5 5.5h2v5h-2zM7 5.5h2v5H7zM11.5 5.5h2v5h-2z",
+  server: "M3 3.5h10v9H3zM8 5.5v5M5.5 8h5",
+  router: "M2.5 8h3.5M6 8l4-4h3.5M6 8l4 4h3.5M12 2.5L13.5 4 12 5.5M12 10.5l1.5 1.5-1.5 1.5",
+  resource_pool: "M5.5 3a2 2 0 1 1 0 4 2 2 0 0 1 0-4zM2 13c0-2.5 1.3-4 3.5-4S9 10.5 9 13M10.5 4a1.6 1.6 0 1 1 0 3.2M11 9.2c1.9.2 3 1.6 3 3.8",
+  play: "M5 3.2v9.6L12.5 8z",
+  pause: "M5 3.5v9M11 3.5v9",
+  step: "M4 3.5v9L10 8zM12 3.5v9",
+  reset: "M3.2 6A5.2 5.2 0 1 1 2.8 9M3 2.8V6h3.2",
+  open: "M2 12.5v-9h4l1.5 1.8H13v2M2 12.5L4 7.3h10.5l-2 5.2z",
+  save: "M3 3h8l2 2v8H3zM5.5 3v3.5h5V3M5.5 13V9.5h5V13",
+  save_as: "M8 13H3V3h8l2 2v2.5M5.5 3v3h4.5V3M9.5 13.5l.4-1.8 3.3-3.3 1.4 1.4-3.3 3.3z",
+  lock: "M4 7.5h8v6H4zM5.5 7.5V5.3a2.5 2.5 0 0 1 5 0v2.2",
+  unlock: "M4 7.5h8v6H4zM5.5 7.5V5.3a2.5 2.5 0 0 1 4.8-.9",
+  clone: "M5.5 5.5h8v8h-8zM10.5 5.5v-3h-8v8h3",
+  edit: "M3 13l.6-2.7 7.2-7.2 2.1 2.1-7.2 7.2z",
+  trash: "M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5M6.8 7v3.8M9.2 7v3.8",
+  plus: "M8 3v10M3 8h10",
+  minus: "M3 8h10",
+  close: "M4 4l8 8M12 4l-8 8",
+  check: "M3 8.5l3.2 3.2L13 5",
+  chevron: "M5 6.5l3 3 3-3",
+  left: "M9.5 4.5L6 8l3.5 3.5",
+  right: "M6.5 4.5L10 8l-3.5 3.5",
+  undo: "M5.5 3L2.5 6l3 3M2.8 6h6.4a3.8 3.8 0 0 1 0 7.5H6",
+  redo: "M10.5 3l3 3-3 3M13.2 6H6.8a3.8 3.8 0 0 0 0 7.5H10",
+  fit: "M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10",
+  layout: "M2.5 6.5h3v3h-3zM10.5 2.5h3v3h-3zM10.5 10.5h3v3h-3zM5.5 8H8M8 4v8M8 4h2.5M8 12h2.5",
+  heat: "M8 2c.5 2.5 3.5 3.8 3.5 7a3.5 3.5 0 0 1-7 0c0-1.3.6-2.2 1.4-3 .2 1 .7 1.6 1.3 1.8C7 5.5 7.2 3.5 8 2z",
+  mcp: "M5.5 2.500v3M10.5 2.500v3M3.5 5.500h9V8a4.5 4.5 0 0 1-9 0zM8 12.500v2",
+  copy: "M5.5 5.500h8v8h-8zM10.5 5.500v-3h-8v8h3",
+  warning: "M8 2.500l6 11H2zM8 6.500v3.200M8 11.600v.1",
+  error: "M8 2a6 6 0 1 1 0 12A6 6 0 0 1 8 2zM8 5v3.800M8 10.800v.1",
+  info: "M8 2a6 6 0 1 1 0 12A6 6 0 0 1 8 2zM8 7.300v3.700M8 5v.1",
+  up: "M8 13V3.500M4 7l4-4 4 4",
+  down: "M8 3v9.500M4 9l4 4 4-4",
+  star: "M8 2.300l1.7 3.6 3.9.5-2.9 2.7.8 3.900L8 11.1 4.5 13l.8-3.900L2.4 6.400l3.9-.5z",
+  table: "M2.5 3h11v10h-11zM2.5 6.300h11M2.5 9.600h11M6.5 3v10",
+  file: "M4 2h5l3 3v9H4zM9 2v3h3",
+} as const;
+
+export type IconName = keyof typeof PATHS;
+
+export function Icon({ name, size = 16 }: { name: IconName; size?: number }) {
+  return (
+    <svg
+      className="icon"
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={name === "pause" ? 2 : 1.3}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d={PATHS[name]} fill={name === "play" ? "currentColor" : undefined} />
+    </svg>
+  );
+}
+
+export const iconPath = (name: IconName): string => PATHS[name];
+
+export function Logo({ size = 18 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path d="M8 12c5 0 4-6 9-6" stroke="currentColor" strokeWidth="2.6" />
+      <path d="M8 12c5 0 4 6 9 6" stroke="currentColor" strokeWidth="2.6" opacity=".5" />
+      <circle cx="6" cy="12" r="3" stroke="currentColor" strokeWidth="2.6" />
+      <rect x="16" y="3.5" width="5" height="5" rx="1.2" fill="currentColor" />
+      <rect x="16" y="15.5" width="5" height="5" rx="1.2" fill="currentColor" opacity=".55" />
+    </svg>
+  );
+}

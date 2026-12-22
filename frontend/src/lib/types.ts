@@ -1,0 +1,439 @@
+// Mirror of the Rust model. Durations in seconds, rates per hour.
+
+export type TimeUnit = "seconds" | "minutes" | "hours" | "days";
+
+export interface RunConfig {
+  horizon_sec: number;
+  warmup_sec: number;
+  replications: number;
+  seed: number;
+  max_threads: number;
+}
+export interface Calendar {
+  enabled: boolean;
+  start_day: number;
+  start_hour: number;
+}
+export interface Settings {
+  time_unit: TimeUnit;
+  calendar: Calendar;
+  currency: string;
+  run: RunConfig;
+}
+export interface Meta {
+  name: string;
+  description: string;
+}
+export interface Project {
+  schema_version: number;
+  meta: Meta;
+  settings: Settings;
+  scenarios: Scenario[];
+  active_scenario: string;
+}
+export type ScenarioOrigin = "base" | "user" | "mcp" | "optimizer";
+export interface Scenario extends Graph {
+  id: string;
+  name: string;
+  description: string;
+  origin: ScenarioOrigin;
+  locked: boolean;
+  last_result?: MonteCarloResult;
+  result_stale: boolean;
+}
+/** Editable content of a scenario. */
+export interface Graph {
+  nodes: Node[];
+  edges: Edge[];
+  schedules: Schedule[];
+}
+export interface Schedule {
+  id: string;
+  name: string;
+  kind: "capacity" | "rate";
+  values: number[];
+}
+
+export type CompareOp = "eq" | "ne" | "gt" | "ge" | "lt" | "le";
+export interface Clause {
+  field: string;
+  op: CompareOp;
+  value: number | string;
+}
+export interface Condition {
+  combine: "all" | "any";
+  clauses: Clause[];
+}
+export interface Edge {
+  id: string;
+  from: string;
+  to: string;
+  weight: number;
+  condition?: Condition;
+}
+
+export interface EmpiricalPoint {
+  value: number;
+  weight: number;
+}
+export type Distribution =
+  | { type: "deterministic"; value: number }
+  | { type: "exponential"; mean: number }
+  | { type: "truncated_normal"; mean: number; std_dev: number }
+  | { type: "lognormal"; mean: number; std_dev: number }
+  | { type: "weibull"; shape: number; scale: number }
+  | { type: "gamma"; shape: number; scale: number }
+  | { type: "triangular"; min: number; mode: number; max: number }
+  | { type: "uniform"; min: number; max: number }
+  | { type: "empirical"; points: EmpiricalPoint[]; interpolate: boolean };
+export type DistributionType = Distribution["type"];
+
+export type ArrivalProcess =
+  | { type: "poisson"; rate_per_hour: number }
+  | { type: "interarrival"; distribution: Distribution }
+  | { type: "nhpp"; schedule_id: string; multiplier: number };
+
+export type AttrInit = number | string | Distribution;
+export interface EntityClass {
+  category: string;
+  weight: number;
+  priority: number;
+  attributes?: Record<string, AttrInit>;
+}
+export interface SourceConfig {
+  arrivals: ArrivalProcess;
+  batch_size: number;
+  max_entities?: number;
+  classes: EntityClass[];
+}
+export type Discipline = "fifo" | "lifo" | "priority" | "spt";
+export interface QueueConfig {
+  capacity?: number;
+  discipline: Discipline;
+  full_policy: "balking" | "blocking";
+  divert_to?: string;
+  reneging?: { patience: Distribution; divert_to?: string };
+}
+export interface ServerConfig {
+  capacity: number;
+  schedule_id?: string;
+  shift_policy: "finish_current" | "preempt_resume";
+  service: Distribution;
+  service_overrides?: { category: string; distribution: Distribution }[];
+  setup?: Distribution;
+  failures?: { mtbf: Distribution; mttr: Distribution };
+  resources?: { pool_id: string; units: number }[];
+  resource_priority: number;
+}
+export type RoutingRule = "probabilistic" | "conditional" | "join_shortest_queue" | "round_robin" | "overflow";
+export interface RouterConfig {
+  rule: RoutingRule;
+  overflow_threshold?: number;
+}
+export interface PoolConfig {
+  capacity: number;
+  schedule_id?: string;
+}
+export interface SinkConfig {
+  sla_target_sec?: number;
+  counts_as_completed: boolean;
+}
+export interface CostConfig {
+  fixed_per_hour: number;
+  active_per_hour: number;
+  idle_per_hour: number;
+  holding_per_hour: number;
+  abandon_penalty: number;
+  sla_penalty: number;
+  revenue_per_entity: number;
+}
+export type NodeKind =
+  | { type: "source"; config: SourceConfig }
+  | { type: "queue"; config: QueueConfig }
+  | { type: "server"; config: ServerConfig }
+  | { type: "router"; config: RouterConfig }
+  | { type: "resource_pool"; config: PoolConfig }
+  | { type: "sink"; config: SinkConfig };
+export type NodeType = NodeKind["type"];
+export type Node = { id: string; name: string; x: number; y: number; cost: CostConfig } & NodeKind;
+export type NodeOf<T extends NodeType> = Extract<Node, { type: T }>;
+
+export interface Issue {
+  severity: "error" | "warning";
+  code: string;
+  node_id?: string;
+  edge_id?: string;
+  detail?: string;
+  message: string;
+}
+
+export interface Estimate {
+  mean: number;
+  ci_low: number;
+  ci_high: number;
+  std_dev: number;
+  min: number;
+  max: number;
+  n: number;
+}
+export type KpiName =
+  | "throughput_per_hour"
+  | "arrivals_per_hour"
+  | "wip_mean"
+  | "queue_mean"
+  | "lead_mean"
+  | "lead_p50"
+  | "lead_p90"
+  | "lead_p95"
+  | "lead_p99"
+  | "wait_mean"
+  | "wait_p50"
+  | "wait_p90"
+  | "wait_p95"
+  | "wait_p99"
+  | "sla_pct"
+  | "out_of_sla_pct"
+  | "abandon_pct"
+  | "efficiency_pct"
+  | "operating_cost_per_hour"
+  | "holding_cost_per_hour"
+  | "penalty_cost_per_hour"
+  | "total_cost_per_hour"
+  | "revenue_per_hour"
+  | "net_per_hour";
+export interface NodeStats {
+  node_id: string;
+  utilization: Estimate;
+  occupancy: Estimate;
+  waiting: Estimate;
+  wait_sec: Estimate;
+  served_per_hour: Estimate;
+  arrivals_per_hour: number;
+  max_waiting: number;
+  open: number;
+  setup_share: number;
+  blocked_share: number;
+  starved_share: number;
+  down_share: number;
+  blocking_upstream: number;
+  growth_per_hour: number;
+  balked_per_hour: number;
+  reneged_per_hour: number;
+  lost_per_hour: number;
+  cost_per_hour: number;
+}
+export type Level = "healthy" | "pressure" | "bottleneck";
+export type RootCause = "capacity_saturation" | "high_variability" | "downstream_blocking" | "shared_resource_starvation";
+export interface Bottleneck {
+  node_id: string;
+  score: number;
+  level: Level;
+  cause?: RootCause;
+  related_node?: string;
+  rho: number;
+  queue_growth_per_hour: number;
+  wait_share: number;
+  blocking_upstream: number;
+}
+export interface Histogram {
+  bin_width: number;
+  density: number[];
+  cdf: number[];
+  count: number;
+}
+export interface Band {
+  p10: number[];
+  p50: number[];
+  p90: number[];
+}
+export interface MonteCarloResult {
+  scenario_id: string;
+  config: RunConfig;
+  kpis: Partial<Record<KpiName, Estimate>>;
+  nodes: NodeStats[];
+  bottlenecks: Bottleneck[];
+  lead_histogram: Histogram;
+  wait_histogram: Histogram;
+  series: { bucket_sec: number; wip: Band; waiting: Band; throughput_per_hour: Band; wait_sec: Band };
+  sla_target_sec?: number;
+  events: number;
+  unstable_replications: number;
+  engine_bytes: number;
+  elapsed_ms: number;
+}
+
+export interface Delta {
+  absolute: number;
+  percent?: number;
+  ci_low: number;
+  ci_high: number;
+  significant: boolean;
+  improves?: boolean;
+}
+export interface DiffEntry {
+  change: "added" | "removed" | "changed";
+  object: string;
+  name: string;
+  field?: string;
+  before?: string;
+  after?: string;
+}
+export interface Comparison {
+  config: RunConfig;
+  items: {
+    scenario_id: string;
+    name: string;
+    result: MonteCarloResult;
+    deltas: Partial<Record<KpiName, Delta>>;
+    diff: DiffEntry[];
+  }[];
+}
+
+export interface OptimizeRequest {
+  variables: { node_id: string; min: number; max: number }[];
+  max_budget?: number;
+  target_sla_sec?: number;
+  min_sla_pct?: number;
+  run: RunConfig;
+  max_evaluations?: number;
+}
+export interface Candidate {
+  values: Record<string, number>;
+  cost_per_hour: number;
+  total_cost_per_hour: number;
+  wait_mean: number;
+  wait_p95: number;
+  out_of_sla_pct?: number;
+  abandon_pct: number;
+  throughput_per_hour: number;
+  pareto_wait: boolean;
+  pareto_sla: boolean;
+  feasible: boolean;
+}
+export interface OptimizeResult {
+  scenario_id: string;
+  candidates: Candidate[];
+  current: number | null;
+  recommended: number | null;
+  cost_is_capacity: boolean;
+  evaluations: number;
+  elapsed_ms: number;
+}
+
+export interface NodeFrame {
+  q: number;
+  b: number;
+  o: number;
+  blocked: number;
+  starved: number;
+  down: number;
+  h: number;
+  u: number;
+  n: number;
+  l: number;
+  w: number;
+  t: number[];
+}
+export interface LiveKpis {
+  wip: number;
+  throughput_per_hour: number | null;
+  wait_mean: number | null;
+  wait_p95: number | null;
+  lead_mean: number | null;
+  sla_pct: number | null;
+  abandon_pct: number | null;
+  cost_per_hour: number | null;
+  completed: number;
+  abandoned: number;
+  events: number;
+  engine_bytes: number;
+}
+export interface StateFrame {
+  epoch: number;
+  time: number;
+  playing: boolean;
+  speed: number;
+  warm: boolean;
+  unstable: boolean;
+  nodes: NodeFrame[];
+  moves: [edge: number, category: number, priority: number, step: number][];
+  kpis: LiveKpis;
+}
+export interface LiveIndex {
+  epoch: number;
+  scenario_id: string;
+  nodes: string[];
+  edges: string[];
+  categories: string[];
+}
+
+export type Origin = "ui" | "mcp";
+export type JobKind = "monte_carlo" | "compare" | "optimize";
+export type HubEvent =
+  | {
+      type: "project_changed";
+      data: { revision: number; origin: Origin; scenario_id: string; touched: { nodes: string[]; edges: string[] }; mcp_undo: number };
+    }
+  | { type: "job_progress"; data: { kind: JobKind; origin: Origin; progress: number } }
+  | { type: "job_done"; data: { kind: JobKind; origin: Origin; error: string | null } }
+  | { type: "monte_carlo"; data: { origin: Origin; scenario_id: string } }
+  | { type: "comparison"; data: { origin: Origin; result: Comparison } }
+  | { type: "optimization"; data: { origin: Origin; result: OptimizeResult } }
+  | { type: "live_index"; data: LiveIndex }
+  | { type: "live_unavailable"; data: { reason: string } }
+  | { type: "mcp_activity"; data: { tool: string } };
+
+export interface ProjectView {
+  project: Project;
+  path: string | null;
+  revision: number;
+  dirty: boolean;
+  mcp_undo: number;
+}
+export interface Preferences {
+  lang: "es" | "en";
+  theme: "dark" | "light";
+  accent: "steel" | "forest" | "crimson" | "graphite";
+  number_format: "es" | "en";
+  decimals: number;
+  max_threads: number;
+  mcp_enabled: boolean;
+  mcp_port: number;
+  left_width: number;
+  right_width: number;
+}
+export interface McpStatus {
+  enabled: boolean;
+  running: boolean;
+  port: number;
+  error: string | null;
+  executable: string;
+}
+export interface AppState {
+  view: ProjectView;
+  preferences: Preferences;
+  mcp: McpStatus;
+  live: { playing: boolean; speed: number; time_sec: number; ready: boolean };
+  version: string;
+  cores: number;
+}
+export interface HistoryEntry {
+  at: number;
+  project: string;
+  scenario: string;
+  replications: number;
+  horizon_sec: number;
+  seed: number;
+  wait_p95: number | null;
+  throughput_per_hour: number | null;
+  sla_pct: number | null;
+  total_cost_per_hour: number | null;
+}
+export interface DensityPreview {
+  mean: number;
+  p50: number;
+  p95: number;
+  discrete: boolean;
+  points: [number, number][];
+}
+export type TemplateId = "blank" | "clinic" | "supermarket" | "factory" | "warehouse";

@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = ["crates/flowaxis-core", "crates/flowaxis-mcp", "src-tauri"]
+
+[workspace.package]
+version = "1.0.0"
+authors = ["Miguel Serra Cortés <miseco.usa@gmail.com>"]
+license = "MIT"
+repository = "https://github.com/miguelserrac/FlowAxis"
+homepage = "https://github.com/miguelserrac/FlowAxis"
+edition = "2021"
+rust-version = "1.88"
+
+[workspace.dependencies]
+flowaxis-core = { path = "crates/flowaxis-core" }
+flowaxis-mcp = { path = "crates/flowaxis-mcp" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "1"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true
+
+# The engine is numeric code: keep it optimised in debug and test builds so the
+# statistical test-suite finishes in seconds.
+[profile.dev.package.flowaxis-core]
+opt-level = 3

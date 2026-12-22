@@ -1,0 +1,37 @@
+[package]
+name = "flowaxis"
+version = "1.0.0"
+description = "FlowAxis: visual discrete-event simulation, queueing theory and operational flows"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "flowaxis_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+# The desktop runtime cannot be loaded by a plain test binary on Windows:
+# its testable parts live in tests/.
+test = false
+doctest = false
+
+[[bin]]
+name = "flowaxis"
+path = "src/main.rs"
+test = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+flowaxis-core.workspace = true
+flowaxis-mcp.workspace = true
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
+tokio = { version = "1", features = ["io-std", "rt-multi-thread"] }

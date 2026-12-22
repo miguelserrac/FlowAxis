@@ -1,0 +1,25 @@
+{
+  "name": "flowaxis",
+  "private": true,
+  "version": "1.0.0",
+  "description": "FlowAxis: visual discrete-event simulation, queueing theory and operational flows",
+  "author": "Miguel Serra Cortés <miseco.usa@gmail.com>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/miguelserrac/FlowAxis.git"
+  },
+  "scripts": {
+    "postinstall": "npm install --prefix frontend",
+    "dev": "tauri dev",
+    "dev:web": "npm run dev --prefix frontend",
+    "build": "tauri build",
+    "build:web": "npm run build --prefix frontend",
+    "typecheck": "npm run typecheck --prefix frontend",
+    "test": "cargo test --workspace",
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1"
+  }
+}

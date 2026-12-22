@@ -1,0 +1,59 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "FlowAxis",
+  "version": "1.0.0",
+  "identifier": "com.miguelserrac.flowaxis",
+  "build": {
+    "beforeDevCommand": "npm run dev --prefix frontend",
+    "beforeBuildCommand": "npm run build --prefix frontend",
+    "devUrl": "http://localhost:1430",
+    "frontendDist": "../frontend/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "FlowAxis",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 1080,
+        "minHeight": 680,
+        "center": true,
+        "backgroundColor": "#141619",
+        "dragDropEnabled": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "publisher": "Miguel Serra Cortés",
+    "copyright": "Copyright (c) 2026 Miguel Serra Cortés. MIT License.",
+    "category": "Productivity",
+    "shortDescription": "Visual discrete-event and queueing simulator",
+    "longDescription": "FlowAxis is a native workspace to model, simulate and optimize queues and operational flows: live playback, Monte Carlo with confidence intervals, scenario comparison, bottleneck diagnosis, cost optimization and a local MCP server.",
+    "homepage": "https://github.com/miguelserrac/FlowAxis",
+    "license": "MIT",
+    "licenseFile": "../LICENSE",
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.ico", "icons/icon.png"],
+    "fileAssociations": [
+      {
+        "ext": ["flowaxis"],
+        "name": "FlowAxis Project",
+        "description": "FlowAxis project",
+        "mimeType": "application/x-flowaxis",
+        "role": "Editor"
+      }
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico",
+        "displayLanguageSelector": false
+      }
+    }
+  }
+}

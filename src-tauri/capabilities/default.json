@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "The main window only listens to events and calls the validated application commands. It has no direct access to files, network or processes.",
+  "windows": ["main"],
+  "permissions": ["core:event:default", "core:window:allow-set-title"]
+}

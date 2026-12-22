@@ -1,0 +1,122 @@
+name: Build Windows installer
+
+# Publishing a GitHub Release builds the installer with the version of its tag
+# and attaches it to that release. A manual run only leaves a build artifact.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build (empty: the one in the repository)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    name: FlowAxis for Windows (x64)
+    runs-on: windows-latest
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: version
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          $v = if ($env:RELEASE_TAG) { $env:RELEASE_TAG } elseif ($env:INPUT_VERSION) { $env:INPUT_VERSION } else { (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version }
+          $v = $v.Trim() -replace '^v', ''
+          if ($v -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            Write-Host "::error::'$v' is not a valid version (expected 1.2.3)."
+            exit 1
+          }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          Write-Host "Building FlowAxis $v"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            frontend/package-lock.json
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+
+      - name: Sync version
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: node scripts/set-version.mjs $env:VERSION
+
+      - name: Install JavaScript dependencies
+        run: |
+          npm ci --ignore-scripts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm ci --prefix frontend
+
+      - name: Typecheck and build the interface
+        run: |
+          npm run typecheck
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build:web
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Build desktop app and installer
+        run: npx tauri build --bundles nsis
+
+      - name: Collect installer and checksums
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $nsis = @(Get-ChildItem target/release/bundle/nsis/*.exe | Where-Object { $_.Name -like "*$($env:VERSION)*" })
+          if ($nsis.Count -ne 1) { Write-Host "::error::Expected one installer, found $($nsis.Count)."; exit 1 }
+          New-Item -ItemType Directory -Force -Path release | Out-Null
+          $names = "FlowAxis-Setup.exe", "FlowAxis-$($env:VERSION)-x64-setup.exe"
+          $names | ForEach-Object { Copy-Item $nsis[0].FullName "release/$_" }
+          $sums = $names | ForEach-Object { "$((Get-FileHash "release/$_" -Algorithm SHA256).Hash.ToLower())  $_" }
+          # LF line endings, so that `sha256sum -c` accepts the file everywhere.
+          [IO.File]::WriteAllText("$PWD/release/SHA256SUMS.txt", ($sums -join "`n") + "`n")
+          Get-ChildItem release | Format-Table Name, Length
+          Get-Content release/SHA256SUMS.txt
+
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh release upload $env:RELEASE_TAG `
+            release/FlowAxis-Setup.exe `
+            "release/FlowAxis-$($env:VERSION)-x64-setup.exe" `
+            release/SHA256SUMS.txt `
+            --clobber --repo $env:GITHUB_REPOSITORY
+
+      - name: Upload build artifact
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: FlowAxis-${{ steps.version.outputs.version }}-windows-x64
+          path: release/*
+          if-no-files-found: error

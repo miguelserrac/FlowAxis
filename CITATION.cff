@@ -1,0 +1,27 @@
+cff-version: 1.2.0
+message: "If you use FlowAxis in your work, please cite it as below."
+title: "FlowAxis: visual discrete-event and queueing simulator"
+type: software
+authors:
+  - family-names: "Serra Cortés"
+    given-names: "Miguel"
+    email: "miseco.usa@gmail.com"
+    alias: "miguelserrac"
+repository-code: "https://github.com/miguelserrac/FlowAxis"
+url: "https://github.com/miguelserrac/FlowAxis"
+abstract: >-
+  FlowAxis is a native Windows workspace to model, simulate and optimize queues
+  and operational flows: a discrete-event engine written in Rust, live playback
+  on a node canvas, Monte Carlo replications with confidence intervals, scenario
+  comparison on common random numbers, bottleneck diagnosis and a cost versus
+  waiting Pareto optimizer.
+keywords:
+  - discrete-event simulation
+  - queueing theory
+  - operations research
+  - monte carlo
+  - process optimization
+  - tauri
+license: MIT
+version: "1.0.0"
+date-released: "2026-12-22"

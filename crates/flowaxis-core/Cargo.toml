@@ -1,0 +1,22 @@
+[package]
+name = "flowaxis-core"
+description = "FlowAxis discrete-event simulation engine: queueing networks, Monte Carlo, diagnostics and optimisation"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+libm = "0.2"
+ordered-float = "5"
+rand_core = "0.10"
+rand_xoshiro = "0.8"
+rayon = "1"
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+slab = "0.4"
+smallvec = "1"

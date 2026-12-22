@@ -1,0 +1,268 @@
+// Pure helpers over the editable model.
+
+import type {
+  CostConfig,
+  Distribution,
+  DistributionType,
+  Edge,
+  Graph,
+  Node,
+  NodeKind,
+  NodeType,
+  Scenario,
+  Schedule,
+} from "./types";
+
+export const HOUR = 3600;
+export const NODE_TYPES: NodeType[] = ["source", "queue", "server", "router", "resource_pool", "sink"];
+export const DISTRIBUTIONS: DistributionType[] = [
+  "deterministic",
+  "exponential",
+  "truncated_normal",
+  "lognormal",
+  "weibull",
+  "gamma",
+  "triangular",
+  "uniform",
+  "empirical",
+];
+
+export const NO_COST: CostConfig = {
+  fixed_per_hour: 0,
+  active_per_hour: 0,
+  idle_per_hour: 0,
+  holding_per_hour: 0,
+  abandon_penalty: 0,
+  sla_penalty: 0,
+  revenue_per_entity: 0,
+};
+
+export function defaultKind(type: NodeType): NodeKind {
+  switch (type) {
+    case "source":
+      return { type, config: { arrivals: { type: "poisson", rate_per_hour: 12 }, batch_size: 1, classes: [] } };
+    case "queue":
+      return { type, config: { discipline: "fifo", full_policy: "balking" } };
+    case "server":
+      return {
+        type,
+        config: { capacity: 1, shift_policy: "finish_current", service: { type: "exponential", mean: 240 }, resource_priority: 0 },
+      };
+    case "router":
+      return { type, config: { rule: "probabilistic" } };
+    case "resource_pool":
+      return { type, config: { capacity: 2 } };
+    case "sink":
+      return { type, config: { counts_as_completed: true } };
+  }
+}
+
+/** Smallest free identifier with the given prefix. */
+export function freshId(prefix: string, taken: Iterable<string>): string {
+  const used = new Set(taken);
+  for (let i = 1; ; i++) if (!used.has(`${prefix}-${i}`)) return `${prefix}-${i}`;
+}
+export function freshName(base: string, taken: Iterable<string>): string {
+  const used = new Set(taken);
+  if (!used.has(base)) return base;
+  for (let i = 2; ; i++) if (!used.has(`${base} ${i}`)) return `${base} ${i}`;
+}
+
+const PREFIX: Record<NodeType, string> = {
+  source: "source",
+  queue: "queue",
+  server: "server",
+  router: "router",
+  resource_pool: "pool",
+  sink: "sink",
+};
+export function createNode(g: Graph, type: NodeType, name: string, x: number, y: number): Node {
+  return {
+    id: freshId(PREFIX[type], g.nodes.map((n) => n.id)),
+    name: freshName(name, g.nodes.map((n) => n.name)),
+    x,
+    y,
+    cost: NO_COST,
+    ...defaultKind(type),
+  };
+}
+
+export const hasOutput = (n: Node) => n.type !== "sink" && n.type !== "resource_pool";
+export const hasInput = (n: Node) => n.type !== "source" && n.type !== "resource_pool";
+
+export function connect(g: Graph, from: string, to: string): Graph {
+  const a = g.nodes.find((n) => n.id === from);
+  const b = g.nodes.find((n) => n.id === to);
+  if (!a || !b || a === b || !hasOutput(a) || !hasInput(b)) return g;
+  if (g.edges.some((e) => e.from === from && e.to === to)) return g;
+  const edge: Edge = { id: freshId("edge", g.edges.map((e) => e.id)), from, to, weight: 1 };
+  return { ...g, edges: [...g.edges, edge] };
+}
+
+export function patchNode(g: Graph, id: string, f: (n: Node) => Node): Graph {
+  return { ...g, nodes: g.nodes.map((n) => (n.id === id ? f(n) : n)) };
+}
+export function patchEdge(g: Graph, id: string, f: (e: Edge) => Edge): Graph {
+  return { ...g, edges: g.edges.map((e) => (e.id === id ? f(e) : e)) };
+}
+export function removeItems(g: Graph, nodes: string[], edges: string[]): Graph {
+  const n = new Set(nodes);
+  const e = new Set(edges);
+  return {
+    ...g,
+    nodes: g.nodes.filter((x) => !n.has(x.id)),
+    edges: g.edges.filter((x) => !e.has(x.id) && !n.has(x.from) && !n.has(x.to)),
+  };
+}
+
+export function duplicate(g: Graph, ids: string[]): { graph: Graph; created: string[] } {
+  const map = new Map<string, string>();
+  const nodes = [...g.nodes];
+  for (const id of ids) {
+    const n = g.nodes.find((x) => x.id === id);
+    if (!n) continue;
+    const copy = {
+      ...structuredClone(n),
+      id: freshId(PREFIX[n.type], nodes.map((x) => x.id)),
+      name: freshName(n.name.replace(/ \d+$/, ""), nodes.map((x) => x.name)),
+      x: n.x + 32,
+      y: n.y + 32,
+    };
+    map.set(id, copy.id);
+    nodes.push(copy);
+  }
+  const edges = [...g.edges];
+  for (const e of g.edges) {
+    const from = map.get(e.from);
+    const to = map.get(e.to);
+    if (from && to) edges.push({ ...structuredClone(e), id: freshId("edge", edges.map((x) => x.id)), from, to });
+  }
+  return { graph: { ...g, nodes, edges }, created: [...map.values()] };
+}
+
+/** Drops references to nodes and schedules that no longer exist. */
+export function pruneGraph(g: Graph): Graph {
+  const ids = new Map(g.nodes.map((n) => [n.id, n.type]));
+  const schedules = new Set(g.schedules.map((s) => s.id));
+  const nodes = g.nodes.map((n): Node => {
+    if (n.type === "queue") {
+      const c = n.config;
+      const lost = (id?: string) => id !== undefined && !ids.has(id);
+      if (!lost(c.divert_to) && !lost(c.reneging?.divert_to)) return n;
+      const config = { ...c };
+      if (lost(c.divert_to)) delete config.divert_to;
+      if (c.reneging && lost(c.reneging.divert_to)) config.reneging = { patience: c.reneging.patience };
+      return { ...n, config };
+    }
+    if (n.type === "server") {
+      const c = n.config;
+      const lostSchedule = c.schedule_id !== undefined && !schedules.has(c.schedule_id);
+      const kept = c.resources?.filter((r) => ids.get(r.pool_id) === "resource_pool");
+      if (!lostSchedule && kept?.length === c.resources?.length) return n;
+      const config = { ...c, resources: kept };
+      if (lostSchedule) delete config.schedule_id;
+      return { ...n, config };
+    }
+    if (n.type === "resource_pool" && n.config.schedule_id !== undefined && !schedules.has(n.config.schedule_id)) {
+      return { ...n, config: { capacity: n.config.capacity } };
+    }
+    if (n.type === "source" && n.config.arrivals.type === "nhpp" && !schedules.has(n.config.arrivals.schedule_id)) {
+      return { ...n, config: { ...n.config, arrivals: { type: "poisson", rate_per_hour: 12 } } };
+    }
+    return n;
+  });
+  return { ...g, nodes };
+}
+
+/** Nodes that use a weekly schedule. */
+export const usersOf = (g: Graph, scheduleId: string) => g.nodes.filter((n) => scheduleOf(n) === scheduleId);
+export function scheduleOf(n: Node): string | undefined {
+  if (n.type === "source") return n.config.arrivals.type === "nhpp" ? n.config.arrivals.schedule_id : undefined;
+  if (n.type === "server" || n.type === "resource_pool") return n.config.schedule_id;
+  return undefined;
+}
+export function createSchedule(g: Graph, kind: Schedule["kind"], name: string): Schedule {
+  return {
+    id: freshId("schedule", g.schedules.map((s) => s.id)),
+    name: freshName(name, g.schedules.map((s) => s.name)),
+    kind,
+    values: Array.from({ length: 168 }, (_, i) => {
+      const [day, hour] = [Math.floor(i / 24), i % 24];
+      const open = day < 5 && hour >= 8 && hour < 18;
+      return open ? (kind === "rate" ? 12 : 2) : 0;
+    }),
+  };
+}
+
+/** Largest number of channels or units the node can offer. */
+export function capacityOf(sc: Scenario, n: Node): number | null {
+  if (n.type !== "server" && n.type !== "resource_pool") return null;
+  const id = n.config.schedule_id;
+  const s = id ? sc.schedules.find((x) => x.id === id) : undefined;
+  return s ? Math.max(0, ...s.values) : n.config.capacity;
+}
+
+export function categoriesOf(g: Graph): string[] {
+  const out = new Set<string>();
+  for (const n of g.nodes) if (n.type === "source") for (const c of n.config.classes) out.add(c.category);
+  return [...out];
+}
+export function attributesOf(g: Graph): string[] {
+  const out = new Set<string>(["category", "priority"]);
+  for (const n of g.nodes)
+    if (n.type === "source") for (const c of n.config.classes) for (const k of Object.keys(c.attributes ?? {})) out.add(k);
+  return [...out];
+}
+
+/** Mean of a distribution, used to keep the scale when changing its family. */
+export function meanOf(d: Distribution): number {
+  switch (d.type) {
+    case "deterministic":
+      return d.value;
+    case "exponential":
+    case "truncated_normal":
+    case "lognormal":
+      return d.mean;
+    case "weibull":
+    case "gamma":
+      return d.type === "gamma" ? d.shape * d.scale : d.scale * 0.9;
+    case "triangular":
+      return (d.min + d.mode + d.max) / 3;
+    case "uniform":
+      return (d.min + d.max) / 2;
+    case "empirical": {
+      const w = d.points.reduce((a, p) => a + p.weight, 0);
+      return w > 0 ? d.points.reduce((a, p) => a + p.value * p.weight, 0) / w : 60;
+    }
+  }
+}
+export function convertDistribution(d: Distribution, type: DistributionType): Distribution {
+  const m = Math.max(1, Math.round(meanOf(d) * 100) / 100);
+  switch (type) {
+    case "deterministic":
+      return { type, value: m };
+    case "exponential":
+      return { type, mean: m };
+    case "truncated_normal":
+    case "lognormal":
+      return { type, mean: m, std_dev: m * 0.3 };
+    case "weibull":
+      return { type, shape: 2, scale: m / 0.886227 };
+    case "gamma":
+      return { type, shape: 4, scale: m / 4 };
+    case "triangular":
+      return { type, min: m * 0.5, mode: m * 0.9, max: m * 1.6 };
+    case "uniform":
+      return { type, min: m * 0.5, max: m * 1.5 };
+    case "empirical":
+      return {
+        type,
+        interpolate: false,
+        points: [
+          { value: m * 0.5, weight: 1 },
+          { value: m, weight: 2 },
+          { value: m * 1.5, weight: 1 },
+        ],
+      };
+  }
+}
