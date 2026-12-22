@@ -5,7 +5,6 @@ description = "FlowAxis: visual discrete-event simulation, queueing theory and o
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 

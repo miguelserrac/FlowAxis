@@ -7,7 +7,6 @@ version = "1.0.0"
 authors = ["Miguel Serra Cortés <miseco.usa@gmail.com>"]
 license = "MIT"
 repository = "https://github.com/miguelserrac/FlowAxis"
-homepage = "https://github.com/miguelserrac/FlowAxis"
 edition = "2021"
 rust-version = "1.88"
 

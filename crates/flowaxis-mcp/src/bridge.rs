@@ -131,9 +131,11 @@ impl Bridge {
             return Ok((status, res.into_body().collect().await.map_err(|e| e.to_string())?.to_bytes()));
         }
         let local = self.headless.get_or_init(|| async { service((self.factory)(), CancellationToken::new()) }).await;
-        let res = local.clone().oneshot(req).await.map_err(|e| e.to_string())?;
+        // Neither the local service nor its body can fail.
+        let Ok(res) = local.clone().oneshot(req).await;
         let status = res.status();
-        Ok((status, res.into_body().collect().await.map_err(|e| e.to_string())?.to_bytes()))
+        let Ok(body) = res.into_body().collect().await;
+        Ok((status, body.to_bytes()))
     }
 }
 
