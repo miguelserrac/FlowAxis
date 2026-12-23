@@ -4,6 +4,7 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { IconName } from "../ui/icons";
 import { arrange, canPaste, copySelection, cutSelection, duplicateSelection, fit, paste, removeSelection, selectAll, zoomBy } from "../studio/actions";
+import { exportDiagram, exportReport, exportResults, importCsv, importScenarios } from "./exchange";
 import type { Key } from "./i18n";
 import { ipc } from "./ipc";
 import { hud } from "./live";
@@ -85,6 +86,14 @@ const table = {
   "file.save_as": { label: "cmd.save_as", icon: "save_as", keys: "Ctrl+Shift+S", typing: true, enabled: (s) => s.project !== null, run: () => void saveProject(true) },
   "file.save_copy": { label: "cmd.save_copy", enabled: project, run: () => void saveCopy() },
   "file.save_template": { label: "cmd.save_template", enabled: project, run: () => store.set({ dialog: { type: "template" } }) },
+  "import.scenarios": { label: "import.scenarios", icon: "clone", enabled: project, run: () => void importScenarios() },
+  "import.demand": { label: "import.demand", icon: "resources", enabled: project, run: () => void importCsv("demand") },
+  "import.samples": { label: "import.samples", icon: "fit_curve", enabled: project, run: () => void importCsv("samples") },
+  "import.arrivals": { label: "import.arrivals", icon: "source", enabled: project, run: () => void importCsv("arrivals") },
+  "export.report": { label: "export.report", icon: "file", keys: "Ctrl+E", enabled: project, run: () => void exportReport() },
+  "export.results": { label: "export.results", icon: "table", enabled: (s) => project(s) && !!s.project?.scenarios.some((x) => x.last_result), run: () => void exportResults() },
+  "export.svg": { label: "export.diagram_svg", icon: "layout", enabled: project, run: () => void exportDiagram("svg") },
+  "export.png": { label: "export.diagram_png", enabled: project, run: () => void exportDiagram("png") },
   "file.versions": { label: "cmd.versions", icon: "history", enabled: project, run: dialog("versions") },
   "file.properties": { label: "cmd.properties", icon: "info", enabled: project, run: dialog("properties") },
   "file.close": { label: "cmd.close", keys: "Ctrl+W", typing: true, enabled: (s) => s.project !== null, run: () => void closeProject() },
@@ -197,6 +206,9 @@ export const MENUS: MenuSpec[] = [
       "file.save_as",
       "file.save_copy",
       "file.save_template",
+      "-",
+      { label: "menu.import", items: ["import.scenarios", "-", "import.demand", "import.samples", "import.arrivals"] },
+      { label: "menu.export", items: ["export.report", "export.results", "-", "export.svg", "export.png"] },
       "-",
       "file.versions",
       "file.properties",

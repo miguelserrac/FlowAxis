@@ -178,11 +178,11 @@ impl Store {
 }
 
 /// Writes a file through a temporary one, so a crash never truncates it.
-pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+pub fn write_atomic(path: &Path, content: impl AsRef<[u8]>) -> Result<(), String> {
     let tmp = path.with_extension("flowaxis.tmp");
     let write = || {
         let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(text.as_bytes())?;
+        f.write_all(content.as_ref())?;
         f.sync_all()?;
         drop(f);
         std::fs::rename(&tmp, path)

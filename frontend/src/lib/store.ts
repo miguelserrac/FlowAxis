@@ -13,6 +13,7 @@ import { hud, live, onFrame, setLiveIndex } from "./live";
 import { pruneGraph } from "./model";
 import type {
   ChangeKind,
+  CsvPreview,
   DocumentStatus,
   Graph,
   HubEvent,
@@ -28,6 +29,7 @@ import type {
   ProjectView,
   Recovery,
   Scenario,
+  ScenarioOffer,
   Settings,
   StateFrame,
   TemplateInfo,
@@ -43,9 +45,13 @@ export interface Toast {
   id: number;
   tone: "info" | "error" | "mcp";
   text: string;
+  /** What can be done next. */
+  action?: { label: string; run: () => void };
 }
 export type Dialog =
-  | { type: "locked"; edit: Edit }
+  | { type: "locked"; edit: Edit; after?: () => void }
+  | { type: "import_csv"; kind: "demand" | "samples" | "arrivals"; preview: CsvPreview }
+  | { type: "import_scenarios"; offers: ScenarioOffer[] }
   | { type: "discard"; proceed: () => void }
   | { type: "recovery"; recovery: Recovery }
   | { type: "properties" | "versions" | "shortcuts" | "about" }
@@ -150,10 +156,10 @@ export const fileName = (path: string | null, project: Project) => path?.split(/
 export const untitled = (name: string) => (name.toLowerCase().includes(t("file.untitled").toLowerCase()) ? name : `${t("file.untitled")} · ${name}`);
 
 let toastId = 0;
-export function toast(text: string, tone: Toast["tone"] = "info") {
+export function toast(text: string, tone: Toast["tone"] = "info", action?: Toast["action"]) {
   const id = ++toastId;
-  store.set((s) => ({ toasts: [...s.toasts.filter((t) => t.text !== text).slice(-3), { id, tone, text }] }));
-  setTimeout(() => dismissToast(id), tone === "error" ? 9000 : 4500);
+  store.set((s) => ({ toasts: [...s.toasts.filter((t) => t.text !== text).slice(-3), { id, tone, text, action }] }));
+  setTimeout(() => dismissToast(id), tone === "error" || action ? 9000 : 4500);
 }
 export const dismissToast = (id: number) => store.set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
 
@@ -277,19 +283,21 @@ export function flush(): Promise<void> {
 
 /**
  * Applies an edit to the active scenario. Consecutive edits with the same
- * `merge` key are a single undo step.
+ * `merge` key are a single undo step. `after` runs once the edit is made, which
+ * for a locked scenario depends on the answer of the user.
  */
-export function edit(change: Edit, opts: { merge?: string; layout?: boolean } = {}) {
+export function edit(change: Edit, opts: { merge?: string; layout?: boolean; after?: () => void } = {}) {
   const sc = activeOf(store.get().project);
   if (!sc) return;
   if (sc.locked) {
-    store.set({ dialog: { type: "locked", edit: change } });
+    store.set({ dialog: { type: "locked", edit: change, after: opts.after } });
     return;
   }
   const merge = opts.merge ?? (opts.layout ? "layout" : undefined);
   // Each step of the history reaches the core on its own.
   if (pending && (!merge || pending.merge !== merge)) void flush().catch(fail);
   replaceGraph(sc.id, pruneGraph(change(graphOf(sc))), !opts.layout, merge);
+  opts.after?.();
 }
 
 async function travel(go: () => Promise<ChangeKind | null>) {
@@ -354,7 +362,7 @@ export async function resolveLocked(how: "clone" | "unlock") {
   const id = project.active_scenario;
   if (how === "clone") await cloneScenario(id);
   else await setScenarioInfo(id, { locked: false });
-  if (!activeOf(store.get().project)?.locked) edit(dialog.edit);
+  if (!activeOf(store.get().project)?.locked) edit(dialog.edit, { after: dialog.after });
 }
 
 export function updateSettings(change: Partial<Settings>, meta?: Partial<Meta>) {

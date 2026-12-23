@@ -23,6 +23,8 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   - *Shifts*: the units needed in each slot of the week to reach a service level, checked by simulating and applied as a new scenario.
   - *Data fitting*: parameters by maximum likelihood, Kolmogorov-Smirnov and Anderson-Darling tests, histogram and Q-Q plot. A distribution that a test rejects is never presented as a good fit.
   - *Queue calculator*: M/M/c, M/M/c/K, Erlang B, C and A, and M/G/1, checked against the simulation when the model meets their assumptions, and with the reasons when it does not.
+- **Import** scenarios from another project, hourly demand, time samples and arrival logs with date and time. The CSV can use `,` or `;` and a decimal comma or point, with a preview and the reason why each row is left out.
+- **Export** a self-contained report (HTML, ready to print to PDF) with the diagram, the assumptions, the indicators with their intervals, the charts, the bottlenecks and the comparison; the results as CSV; the diagram as SVG or PNG; and every chart as PNG, SVG or CSV.
 - **Automatic warm-up** (MSER-5) and **replications until a requested precision**, with a maximum.
 - Results in plain language, wait by hour of arrival, utilisation and queue of each block along the time, and evolution by month.
 - The optimiser can also vary the places of a queue and meet several limits at once.

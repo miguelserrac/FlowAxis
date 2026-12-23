@@ -46,7 +46,7 @@ pub fn summarize(sc: &Scenario, settings: &ProjectSettings, r: &MonteCarloResult
             Tone::Bad,
             d.nodes.first().map(String::as_str),
             t.say(
-                format!("El sistema se bloquea en {} de {n} réplicas, la primera vez el {at}: {nodes} se esperan entre sí y nada puede avanzar. Dé más sitio a esas colas o permita que quien no cabe se marche.", d.replications),
+                format!("El sistema se bloquea en {} de {n} réplicas, la primera vez el {at}: {nodes} se esperan entre sí y nada puede avanzar. Da más sitio a esas colas o deja que quien no cabe se marche.", d.replications),
                 format!("The system locks up in {} of {n} replications, the first time on {at}: {nodes} wait for each other and nothing can move. Give those queues more room, or let whoever does not fit leave.", d.replications),
             ),
         );

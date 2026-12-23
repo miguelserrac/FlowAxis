@@ -1,6 +1,7 @@
 //! FlowAxis desktop shell: window, commands, files and the MCP endpoint.
 
 mod commands;
+mod exchange;
 mod library;
 mod session;
 mod store;
@@ -9,6 +10,7 @@ use flowaxis_mcp::bridge::Bridge;
 use flowaxis_mcp::http::Endpoint;
 use flowaxis_core::templates::{build, Template};
 use flowaxis_mcp::{EventSink, Hub, HubEvent};
+use exchange::Exchange;
 use session::Session;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +25,7 @@ pub struct App {
     pub store: Arc<Store>,
     pub session: Arc<Session>,
     pub endpoint: Mutex<McpState>,
+    pub exchange: Exchange,
     /// The interface was asked whether the window can be closed.
     pub closing: AtomicBool,
 }
@@ -161,7 +164,7 @@ pub fn run() {
                 let _ = session.open_file(&hub, &p);
             }
             autosave(Arc::downgrade(&hub), session.clone());
-            app.manage(App { hub, store, session, endpoint: Mutex::default(), closing: AtomicBool::new(false) });
+            app.manage(App { hub, store, session, endpoint: Mutex::default(), exchange: Exchange::default(), closing: AtomicBool::new(false) });
             let handle = app.handle().clone();
             tauri::async_runtime::block_on(async move {
                 handle.state::<App>().apply_mcp(prefs.mcp_enabled, prefs.mcp_port).await;
@@ -235,6 +238,18 @@ pub fn run() {
             commands::export_template,
             commands::import_template,
             commands::open_releases,
+            commands::pick_csv,
+            commands::split_csv,
+            commands::read_csv,
+            commands::pick_scenarios,
+            commands::import_scenarios,
+            commands::forget_import,
+            commands::export_report,
+            commands::open_report,
+            commands::export_results,
+            commands::diagram_svg,
+            commands::export_table,
+            commands::export_image,
             commands::set_preferences,
             commands::history,
             commands::clear_history,

@@ -9,6 +9,7 @@ import { DiffList } from "../views/Compare";
 import { ago } from "../views/Home";
 import { Button, cx, Field, Modal, Select, TextInput } from "./controls";
 import { Icon, Logo } from "./icons";
+import { ImportCsv, ImportScenarios } from "./Import";
 
 export function Dialogs() {
   const dialog = useApp((s) => s.dialog);
@@ -27,6 +28,10 @@ export function Dialogs() {
       return <Versions />;
     case "template":
       return <Template template={dialog.template} />;
+    case "import_csv":
+      return <ImportCsv key={dialog.preview.name} kind={dialog.kind} preview={dialog.preview} />;
+    case "import_scenarios":
+      return <ImportScenarios offers={dialog.offers} />;
     case "shortcuts":
       return <Shortcuts />;
     case "about":

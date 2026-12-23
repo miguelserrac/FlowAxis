@@ -11,9 +11,10 @@ use flowaxis_core::live::{LiveIndex, StateFrame};
 use flowaxis_core::queueing::{self, Contrast, Obstacle, Recognized};
 use flowaxis_core::sensitivity::{self, SensitivityRequest, SensitivityResult};
 use flowaxis_core::sizing::{self, SizingRequest, SizingResult};
-use flowaxis_core::study::{refresh_stale, slim_comparison, slim_optimization, Study};
+use flowaxis_core::study::{fingerprint, refresh_stale, slim_comparison, slim_optimization, Study};
 use flowaxis_core::summary::{summarize, Finding};
 use flowaxis_core::templates::{build, Lang, Template};
+use flowaxis_core::text::Text;
 use flowaxis_core::validate::validate_structure;
 use flowaxis_core::*;
 use schemars::JsonSchema;
@@ -436,6 +437,27 @@ impl Hub {
         self.change(Change::new(ChangeKind::CreateScenario, origin), |p| Ok(insert(p, sc)))
     }
 
+    /// Adds scenarios of another document as a single change. Their results
+    /// come along, marked as old when they were made with another calendar.
+    pub fn import_scenarios(&self, list: Vec<Scenario>, origin: Origin) -> Res<usize> {
+        if list.is_empty() {
+            return Err("no scenario was chosen".into());
+        }
+        list.iter().try_for_each(check_structure)?;
+        self.change(Change::new(ChangeKind::CreateScenario, origin), |p| {
+            let n = list.len();
+            for mut sc in list {
+                if let Some(r) = &sc.last_result {
+                    sc.result_stale |= r.model != fingerprint(&sc, &p.settings.calendar);
+                }
+                sc.locked = false;
+                sc.origin = ScenarioOrigin::User;
+                insert(p, sc);
+            }
+            Ok(n)
+        })
+    }
+
     pub fn delete_scenario(&self, id: &str, origin: Origin) -> Res<()> {
         self.change(Change::new(ChangeKind::DeleteScenario, origin), |p| {
             if find(p, id)?.locked {
@@ -732,6 +754,12 @@ impl Hub {
         let s = self.read()?;
         let sc = find(&s.project, id)?;
         Ok(sc.last_result.as_ref().map(|r| summarize(sc, &s.project.settings, r, lang)).unwrap_or_default())
+    }
+
+    /// The diagram as a standalone picture.
+    pub fn diagram(&self, id: &str, lang: Lang) -> Res<String> {
+        let s = self.read()?;
+        Ok(flowaxis_core::diagram::svg(find(&s.project, id)?, &Text { lang, currency: &s.project.settings.currency }))
     }
 
     /// Keeps an outcome in the document; it may already be out of date if the

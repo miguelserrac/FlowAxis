@@ -158,10 +158,24 @@ function Toasts() {
   return (
     <div className="toasts" role="status">
       {toasts.map((x) => (
-        <button key={x.id} type="button" className={cx("toast acrylic", x.tone)} onClick={() => dismissToast(x.id)}>
-          <Icon name={x.tone === "error" ? "error" : x.tone === "mcp" ? "mcp" : "info"} size={15} />
-          <span>{x.text}</span>
-        </button>
+        <div key={x.id} className={cx("toast acrylic", x.tone)}>
+          <button type="button" onClick={() => dismissToast(x.id)}>
+            <Icon name={x.tone === "error" ? "error" : x.tone === "mcp" ? "mcp" : "info"} size={15} />
+            <span>{x.text}</span>
+          </button>
+          {x.action && (
+            <button
+              type="button"
+              className="toast-action"
+              onClick={() => {
+                dismissToast(x.id);
+                x.action?.run();
+              }}
+            >
+              {x.action.label}
+            </button>
+          )}
+        </div>
       ))}
     </div>
   );

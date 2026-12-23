@@ -921,17 +921,127 @@ kbd {
 .toast {
   display: flex;
   align-items: center;
-  gap: 8px;
   max-width: 420px;
+  box-shadow: var(--shadow);
+}
+.toast button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   padding: 8px 12px;
   text-align: left;
-  box-shadow: var(--shadow);
+}
+.toast .toast-action {
+  flex: none;
+  align-self: stretch;
+  border-left: 1px solid var(--line);
+  color: var(--accent-hi);
+  font-weight: 600;
+}
+.toast .toast-action:hover {
+  background: var(--hover);
 }
 .toast.error .icon {
   color: var(--bad);
 }
 .toast.mcp .icon {
   color: var(--mcp);
+}
+
+.import {
+  display: grid;
+  gap: 10px;
+  max-height: calc(100vh - 210px);
+  overflow: auto;
+}
+.import-roles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(124px, 1fr));
+  gap: 10px;
+}
+.import-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+.import-columns.single {
+  grid-template-columns: minmax(0, 1fr);
+}
+.import-columns > div {
+  display: grid;
+  gap: 8px;
+}
+.import .table-scroll {
+  max-height: min(250px, 30vh);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+.import-rows th,
+.import-rows td {
+  padding: 3px 10px;
+}
+.data.import-rows th,
+.data.import-rows td {
+  text-align: left;
+}
+.import-rows td {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-3);
+}
+.import-rows td.used,
+.import-rows th.used {
+  color: var(--text);
+}
+.import-rows td.bad {
+  color: var(--bad);
+  background: color-mix(in srgb, var(--bad) 12%, transparent);
+}
+.import-issues summary {
+  color: var(--warn);
+  font-size: 12px;
+}
+.import-issues ul {
+  max-height: 92px;
+  margin: 4px 0 0;
+  padding-left: 18px;
+  overflow: auto;
+  font-size: 12px;
+}
+.import-result p {
+  margin-bottom: 4px;
+}
+.import-target {
+  display: grid;
+  gap: 10px;
+  justify-items: start;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+.import-target .import-roles {
+  width: 100%;
+}
+.offers {
+  margin: 10px 0;
+  padding: 0;
+  list-style: none;
+  max-height: 300px;
+  overflow: auto;
+}
+.offers label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 4px;
+}
+.offers span {
+  color: var(--text);
+}
+.offers small {
+  margin-left: auto;
+  color: var(--text-3);
 }
 
 .empty {
@@ -2327,6 +2437,11 @@ progress::-webkit-progress-value {
   .command-bar .live .segmented button {
     padding: 0 7px;
   }
+}
+/* While the colours of a chart are read to export it. */
+.still * {
+  animation: none !important;
+  transition: none !important;
 }
 @media (prefers-reduced-motion: reduce) {
   * {

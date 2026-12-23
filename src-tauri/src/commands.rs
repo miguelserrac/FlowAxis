@@ -2,6 +2,7 @@
 //! the hub; the web view never touches files, sockets or processes itself.
 
 use crate::library::{compare_versions, has_extension, read_document, recovery_key, Recent, Recovery, ScenarioChange, Version, EXTENSION};
+use crate::exchange::{Offer, Preview, ReadRequest, Reading};
 use crate::session::lang_of;
 use crate::store::{write_atomic, HistoryEntry, Preferences};
 use crate::App;
@@ -14,6 +15,7 @@ use flowaxis_core::sensitivity::SensitivityRequest;
 use flowaxis_core::sizing::SizingRequest;
 use flowaxis_core::summary::Finding;
 use flowaxis_core::templates::{build, Lang, Sector, Template};
+use flowaxis_core::report::{self, Cell};
 use flowaxis_core::*;
 use flowaxis_mcp::history::ChangeKind;
 use flowaxis_mcp::hub::{DocumentStatus, ProjectView, TheoryCheck};
@@ -408,7 +410,7 @@ pub async fn save_copy(app: AppHandle) -> Res<Option<String>> {
         return Err("choose another name: that is the file you are working on".into());
     }
     crate::library::keep_old_format(&path)?;
-    write_atomic(&path, &persist::to_json(&view.project)?)?;
+    write_atomic(&path, persist::to_json(&view.project)?)?;
     Ok(Some(path.display().to_string()))
 }
 
@@ -487,9 +489,8 @@ fn launch(mut c: std::process::Command) -> Res<()> {
     c.spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
-/// Opens the page of published versions in the browser of the user.
-#[tauri::command]
-pub fn open_releases() -> Res<()> {
+/// Opens an address or a document with the program that the system has for it.
+fn open_outside(target: impl AsRef<std::ffi::OsStr>) -> Res<()> {
     let mut c = if cfg!(windows) {
         let mut c = std::process::Command::new("rundll32.exe");
         c.arg("url.dll,FileProtocolHandler");
@@ -497,8 +498,127 @@ pub fn open_releases() -> Res<()> {
     } else {
         std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" })
     };
-    c.arg(RELEASES);
+    c.arg(target);
     launch(c)
+}
+
+/// Opens the page of published versions in the browser of the user.
+#[tauri::command]
+pub fn open_releases() -> Res<()> {
+    open_outside(RELEASES)
+}
+
+// ---------------------------------------------------------- import and export
+
+const TABLE: Filter = ("CSV", &["csv", "txt", "tsv"]);
+
+/// Asks for a table and shows its start; nothing when cancelled.
+#[tauri::command]
+pub async fn pick_csv(app: AppHandle) -> Res<Option<Preview>> {
+    let Some(path) = pick_file(&app, TABLE).await? else { return Ok(None) };
+    tauri::async_runtime::spawn_blocking(move || app.state::<App>().exchange.load_csv(&path).map(Some)).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn split_csv(app: AppHandle, delimiter: char) -> Res<Preview> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<App>().exchange.split_csv(delimiter)).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn read_csv(app: AppHandle, request: ReadRequest) -> Res<Reading> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<App>().exchange.read_csv(&request)).await.map_err(|e| e.to_string())?
+}
+
+/// Asks for another document and lists its scenarios.
+#[tauri::command]
+pub async fn pick_scenarios(app: AppHandle) -> Res<Option<Vec<Offer>>> {
+    let Some(path) = pick_file(&app, DOCUMENT).await? else { return Ok(None) };
+    app.state::<App>().exchange.load_scenarios(&path).map(Some)
+}
+
+#[tauri::command]
+pub fn import_scenarios(app: State<'_, App>, ids: Vec<String>) -> Res<usize> {
+    app.exchange.import_scenarios(&app.hub, &ids)
+}
+
+#[tauri::command]
+pub fn forget_import(app: State<'_, App>) -> Res<()> {
+    app.exchange.forget()
+}
+
+fn shown(path: &Path) -> Option<String> {
+    Some(path.display().to_string())
+}
+
+/// Writes the report of a scenario. `date` is the day as the user reads it.
+#[tauri::command]
+pub async fn export_report(app: AppHandle, id: String, date: String) -> Res<Option<String>> {
+    let state = app.state::<App>();
+    let view = state.hub.view()?;
+    let text = report::html(&view.project, &id, lang_of(&state.store.preferences().lang), &date)?;
+    let Some(path) = pick_target(&app, &view.project.meta.name, ("HTML", &["html"])).await? else { return Ok(None) };
+    write_atomic(&path, text)?;
+    let name = shown(&path);
+    *state.exchange.report.lock().map_err(|e| e.to_string())? = Some(path);
+    Ok(name)
+}
+
+/// Opens the last report in the browser, where it can be printed.
+#[tauri::command]
+pub fn open_report(app: State<'_, App>) -> Res<()> {
+    let path = app.exchange.report.lock().map_err(|e| e.to_string())?.clone().ok_or("no report has been written")?;
+    if !path.is_file() {
+        return Err(format!("{}: the file is no longer there", path.display()));
+    }
+    open_outside(path)
+}
+
+#[tauri::command]
+pub async fn export_results(app: AppHandle) -> Res<Option<String>> {
+    let state = app.state::<App>();
+    let (view, prefs) = (state.hub.view()?, state.store.preferences());
+    let rows = report::results(&view.project, lang_of(&prefs.lang));
+    if rows.len() < 2 {
+        return Err("there are no results yet: run Monte Carlo first".into());
+    }
+    let Some(path) = pick_target(&app, &view.project.meta.name, TABLE).await? else { return Ok(None) };
+    write_atomic(&path, report::csv(lang_of(&prefs.number_format), &rows))?;
+    Ok(shown(&path))
+}
+
+#[tauri::command]
+pub fn diagram_svg(app: State<'_, App>, id: String) -> Res<String> {
+    let lang = lang_of(&app.store.preferences().lang);
+    app.hub.diagram(&id, lang)
+}
+
+/// Writes the table of a chart.
+#[tauri::command]
+pub async fn export_table(app: AppHandle, name: String, rows: Vec<Vec<Cell>>) -> Res<Option<String>> {
+    let Some(path) = pick_target(&app, &name, TABLE).await? else { return Ok(None) };
+    let format = lang_of(&app.state::<App>().store.preferences().number_format);
+    write_atomic(&path, report::csv(format, &rows))?;
+    Ok(shown(&path))
+}
+
+/// Picture drawn by the interface.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Image {
+    Svg(String),
+    Png(Vec<u8>),
+}
+
+#[tauri::command]
+pub async fn export_image(app: AppHandle, name: String, image: Image) -> Res<Option<String>> {
+    let (content, filter): (Vec<u8>, Filter) = match image {
+        Image::Svg(s) if s.trim_start().starts_with("<svg") => (s.into_bytes(), ("SVG", &["svg"])),
+        Image::Png(b) if b.starts_with(b"\x89PNG") => (b, ("PNG", &["png"])),
+        _ => return Err("the picture is not valid".into()),
+    };
+    let Some(path) = pick_target(&app, &name, filter).await? else { return Ok(None) };
+    write_atomic(&path, content)?;
+    Ok(shown(&path))
 }
 
 // ------------------------------------------------------------------ versions

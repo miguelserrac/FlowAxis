@@ -2,6 +2,9 @@
 //! runtime (see `store.rs`).
 
 #[allow(dead_code)]
+#[path = "../src/exchange.rs"]
+mod exchange;
+#[allow(dead_code)]
 #[path = "../src/library.rs"]
 mod library;
 #[allow(dead_code)]
@@ -319,4 +322,49 @@ fn damaged_files_are_rejected_with_a_reason() {
         assert!(e.contains(name) && e.len() > 20, "{e}");
         assert!(!d.hub.view().unwrap().open);
     }
+}
+
+#[test]
+fn scenarios_of_another_document_arrive_as_one_change() {
+    let d = Desk::new("import_scenarios");
+    d.session.open(&d.hub, build(Template::Clinic, Lang::Es), None).unwrap();
+    let mut other = build(Template::Factory, Lang::Es);
+    let run = RunConfig { replications: 2, horizon_sec: 86_400.0, ..other.settings.run.clone() };
+    let r = flowaxis_core::run_monte_carlo(&other.scenarios[0], &other.settings.calendar, &run, &Default::default()).unwrap();
+    other.scenarios[0].last_result = Some(Box::new(r));
+    let file = d.dir.join("other.flowaxis");
+    std::fs::write(&file, persist::to_json(&other).unwrap()).unwrap();
+
+    let x = exchange::Exchange::default();
+    let offers = x.load_scenarios(&file).unwrap();
+    assert_eq!((offers.len(), offers[0].simulated, offers[1].simulated), (2, true, false));
+    let before = d.hub.view().unwrap().project;
+    assert!(x.import_scenarios(&d.hub, &[]).is_err());
+    let ids: Vec<String> = offers.iter().map(|o| o.id.clone()).collect();
+    assert_eq!(x.import_scenarios(&d.hub, &ids).unwrap(), 2);
+    let p = d.hub.view().unwrap().project;
+    assert_eq!(p.scenarios.len(), before.scenarios.len() + 2);
+    let new = &p.scenarios[before.scenarios.len()];
+    assert!(new.last_result.is_some() && !new.result_stale && !new.locked && new.name == "Base 2");
+    // The file was released, and everything goes away in one step.
+    assert!(x.import_scenarios(&d.hub, &ids).is_err());
+    d.hub.undo().unwrap();
+    assert_eq!(d.hub.view().unwrap().project, before);
+}
+
+#[test]
+fn tables_are_split_again_and_read_by_columns() {
+    use exchange::*;
+    let d = Desk::new("import_csv");
+    let file = d.dir.join("tiempos.csv");
+    std::fs::write(&file, "paciente;min\nA;3,5\nB;x\nC;4\n").unwrap();
+    let x = Exchange::default();
+    assert!(x.split_csv(',').is_err());
+    let p = x.load_csv(&file).unwrap();
+    assert_eq!((p.delimiter, p.decimal, p.columns, p.total, p.name.as_str()), (';', ',', 2, 3, "tiempos.csv"));
+    let Reading::Samples(s) = x.read_csv(&ReadRequest::Samples { column: 1, unit: flowaxis_core::TimeUnit::Minutes }).unwrap() else { panic!() };
+    assert_eq!((s.values, s.issues.total, s.issues.list[0].line), (vec![210.0, 240.0], 1, 3));
+    assert_eq!(x.split_csv('\t').unwrap().columns, 1);
+    x.forget().unwrap();
+    assert!(x.split_csv(';').is_err());
 }

@@ -775,3 +775,62 @@ export interface ScenarioChange {
   state: "added" | "removed" | "changed" | "same";
   changes: DiffEntry[];
 }
+
+// --------------------------------------------------------- import and export
+
+export interface CsvPreview {
+  name: string;
+  delimiter: string;
+  decimal: string;
+  /** Empty when the first row already has data. */
+  header: string[];
+  columns: number;
+  /** Only the first ones. */
+  rows: { line: number; cells: string[] }[];
+  total: number;
+}
+type DateOrder = "day_first" | "month_first" | null;
+export type ReadRequest =
+  | { kind: "samples"; column: number; unit: TimeUnit }
+  | { kind: "demand"; layout: { layout: "grid" } | { layout: "rows"; day: number | null; hour: number | null; value: number; order: DateOrder } }
+  | { kind: "arrivals"; columns: { date: number; time: number | null; category: number | null; order: DateOrder } };
+export interface RowIssue {
+  line: number;
+  column: number;
+  text: string;
+  code: "missing" | "not_number" | "negative" | "not_date" | "not_hour" | "not_day";
+}
+interface ReadOutcome {
+  issues: { list: RowIssue[]; total: number };
+  problem: "empty" | "grid" | "length" | "too_long" | null;
+}
+export interface Samples extends ReadOutcome {
+  values: number[];
+}
+export interface Demand extends ReadOutcome {
+  week: number[];
+  missing: number;
+  dates: number;
+  order: DateOrder;
+  ambiguous: boolean;
+}
+export interface ArrivalLog extends ReadOutcome {
+  start_date: string;
+  last_date: string;
+  times_sec: number[];
+  categories: string[];
+  count: number;
+  too_many: boolean;
+  week: number[];
+  repeat_sec: number;
+  order: DateOrder;
+  ambiguous: boolean;
+}
+export type CsvReading = ({ kind: "samples" } & Samples) | ({ kind: "demand" } & Demand) | ({ kind: "arrivals" } & ArrivalLog);
+export interface ScenarioOffer {
+  id: string;
+  name: string;
+  blocks: number;
+  simulated: boolean;
+}
+export type TableCell = string | number | null;

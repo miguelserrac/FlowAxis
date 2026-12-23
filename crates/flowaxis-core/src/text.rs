@@ -63,7 +63,11 @@ impl Text<'_> {
     }
 
     pub fn money(&self, v: f64) -> String {
-        let n = self.fixed(v, if v.abs() >= 100.0 { 0 } else { 2 });
+        let mut n = self.fixed(v, if v.abs() >= 100.0 { 0 } else { 2 });
+        // Cents are written with both figures.
+        if let Some(at) = n.rfind(if self.lang == Lang::Es { ',' } else { '.' }).filter(|at| v.abs() < 100.0 && n.len() - at == 2) {
+            n.insert(at + 2, '0');
+        }
         match (self.currency, self.lang) {
             ("", _) => n,
             (c, Lang::Es) => format!("{n}\u{a0}{c}"),
@@ -103,14 +107,23 @@ impl Text<'_> {
         }
     }
 
-    /// `YYYY-MM` as a month and its year.
-    pub fn month(&self, text: &str) -> String {
+    /// Zero is January.
+    pub fn month_name(&self, month: usize) -> &'static str {
         const ES: [&str; 12] = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"];
         const EN: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+        match self.lang {
+            Lang::Es => ES[month % 12],
+            Lang::En => EN[month % 12],
+        }
+    }
+
+    /// `YYYY-MM` as a month and its year.
+    pub fn month(&self, text: &str) -> String {
         let Some((year, m)) = text.split_once('-').and_then(|(y, m)| Some((y, m.parse::<usize>().ok()?))).filter(|x| (1..=12).contains(&x.1)) else {
             return text.into();
         };
-        self.say(format!("{} de {year}", ES[m - 1]), format!("{} {year}", EN[m - 1]))
+        let name = self.month_name(m - 1);
+        self.say(format!("{name} de {year}"), format!("{name} {year}"))
     }
 
     /// Instant of the simulation: a date, a weekday or an elapsed time.
@@ -146,7 +159,7 @@ mod tests {
         assert_eq!((es.fixed(12345.678, 2), en.fixed(1234.5, 1)), ("12.345,68".into(), "1,234.5".into()));
         assert_eq!((es.fixed(1234.0, 0), es.fixed(-0.001, 2), es.num(-3.456)), ("1234".into(), "0".into(), "−3,46".into()));
         assert_eq!((es.pct(7.25), en.pct(96.4)), ("7,2\u{a0}%".into(), "96%".into()));
-        assert_eq!((es.money(12.5), en.money(1500.0)), ("12,5\u{a0}€".into(), "$1,500".into()));
+        assert_eq!((es.money(12.5), en.money(1500.0)), ("12,50\u{a0}€".into(), "$1,500".into()));
         for (sec, text) in [(3.25, "3,2 s"), (59.7, "1 min"), (3599.8, "1 h"), (200.0, "3 min 20 s"), (5400.0, "1 h 30 min"), (90_000.0, "1 d 1 h"), (0.0, "0 s")] {
             assert_eq!(es.dur(sec).replace('\u{a0}', " "), text, "{sec}");
         }

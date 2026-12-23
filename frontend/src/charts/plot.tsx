@@ -1,8 +1,9 @@
 // Shared chart scaffolding: size, scales, axes, tooltip and table view.
 
-import { useCallback, useState, type PointerEvent, type ReactNode } from "react";
+import { useCallback, useRef, useState, type PointerEvent, type ReactNode } from "react";
+import { exportChart, exportTable } from "../lib/exchange";
 import { useT } from "../lib/i18n";
-import { cx } from "../ui/controls";
+import { cx, Menu } from "../ui/controls";
 import { Icon } from "../ui/icons";
 
 export function useSize(): [(el: HTMLElement | null) => (() => void) | undefined, number] {
@@ -145,8 +146,11 @@ export function ChartCard({
   const t = useT();
   const [asTable, setAsTable] = useState(false);
   const data = asTable ? table?.() : undefined;
+  const card = useRef<HTMLElement>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const picture = (kind: "svg" | "png") => () => card.current && void exportChart(card.current, title, kind);
   return (
-    <section className={cx("card chart-card", className)}>
+    <section ref={card} className={cx("card chart-card", className)}>
       <header>
         <div>
           <h3>{title}</h3>
@@ -164,6 +168,29 @@ export function ChartCard({
             >
               <Icon name="table" size={14} />
             </button>
+          )}
+          <button
+            type="button"
+            className={cx("btn ghost square small", menu && "active")}
+            title={t("chart.export")}
+            aria-haspopup="menu"
+            onClick={(e) => {
+              const r = e.currentTarget.getBoundingClientRect();
+              setMenu({ x: r.left, y: r.bottom + 4 });
+            }}
+          >
+            <Icon name="export" size={14} />
+          </button>
+          {menu && (
+            <Menu
+              {...menu}
+              items={[
+                { label: t("chart.export_png"), disabled: !!data, run: picture("png") },
+                { label: t("chart.export_svg"), disabled: !!data, run: picture("svg") },
+                ...(table ? [{ label: t("chart.export_csv"), run: () => void exportTable(title, [table().head, ...table().rows]) }] : []),
+              ]}
+              onClose={() => setMenu(null)}
+            />
           )}
         </div>
       </header>
