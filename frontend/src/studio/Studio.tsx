@@ -1,20 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { useT, type Key } from "../lib/i18n";
 import { formatter, useFormat } from "../lib/format";
-import { ipc } from "../lib/ipc";
 import { live, repaint, useHud } from "../lib/live";
-import { connect, createNode, duplicate, patchNode, removeItems } from "../lib/model";
-import { cloneWithCapacity, edit, redo, remoteTouch, select, store, toast, undo, useApp, useScenario } from "../lib/store";
-import type { Edge, Graph, Issue, Node, NodeType, Scenario } from "../lib/types";
+import { connect, createNode } from "../lib/model";
+import { edit, redo, remoteTouch, select, store, undo, useApp, useScenario } from "../lib/store";
+import type { Edge, Issue, Node, NodeType, Scenario } from "../lib/types";
 import { SERIES } from "../charts/plot";
 import { Button, cx, isTyping, Menu, type MenuEntry } from "../ui/controls";
+import { arrange, canPaste, clonePlusOne, duplicateSelection, fit, move, paste, removeSelection, zoomBy } from "./actions";
 import { animateCamera, camera, fitTo, toWorld, zoomAt } from "./camera";
 import { bounds, dropTarget, hitTest, overlaps, rectOf, SIZES, snap, type Point } from "./geometry";
 import { conditionText, nodeSubtitle } from "./labels";
 import { palettePick } from "./palette";
 import { draw, readPalette, type Scene } from "./render";
-
-let clipboard: { graph: Graph; ids: string[] } | null = null;
 
 type Gesture =
   | { type: "pan"; x: number; y: number; cx: number; cy: number }
@@ -125,37 +123,6 @@ export function Studio() {
     repaint.request();
   }, [prefs.theme, prefs.accent]);
 
-  // --------------------------------------------------------------- actions
-  const remove = useCallback(() => {
-    const { selection } = store.get();
-    if (selection.nodes.length + selection.edges.length) edit((g) => removeItems(g, selection.nodes, selection.edges));
-    if (!activeLocked()) select({ nodes: [], edges: [] });
-  }, []);
-  const copyOf = useCallback((source: { graph: Graph; ids: string[] }) => {
-    let created: string[] = [];
-    edit((g) => {
-      const r = duplicate({ ...g, nodes: mergeById(g.nodes, source.graph.nodes), edges: mergeById(g.edges, source.graph.edges) }, source.ids);
-      created = r.created;
-      const keep = new Set(g.nodes.map((n) => n.id).concat(created));
-      const known = new Set(g.edges.map((e) => e.id));
-      return {
-        ...g,
-        nodes: r.graph.nodes.filter((n) => keep.has(n.id)),
-        edges: r.graph.edges.filter((e) => known.has(e.id) || (created.includes(e.from) && created.includes(e.to))),
-      };
-    });
-    if (created.length) select({ nodes: created, edges: [] });
-  }, []);
-  const copySelection = useCallback(() => {
-    const sc = scene.current?.scenario;
-    const { nodes } = store.get().selection;
-    if (sc && nodes.length) clipboard = { graph: { nodes: sc.nodes, edges: sc.edges, schedules: sc.schedules }, ids: [...nodes] };
-  }, []);
-  const duplicateSelection = useCallback(() => {
-    const sc = scene.current?.scenario;
-    const { nodes } = store.get().selection;
-    if (sc && nodes.length) copyOf({ graph: { nodes: sc.nodes, edges: sc.edges, schedules: sc.schedules }, ids: nodes });
-  }, [copyOf]);
   const add = useCallback(
     (type: NodeType, at: Point) => {
       const [w, h] = SIZES[type];
@@ -169,40 +136,16 @@ export function Studio() {
     },
     [t],
   );
-  const arrange = useCallback(async () => {
-    const sc = scene.current?.scenario;
-    if (!sc) return;
-    try {
-      const at = new Map(await ipc.layout({ nodes: sc.nodes, edges: sc.edges, schedules: sc.schedules }));
-      edit((g) => ({ ...g, nodes: g.nodes.map((n) => ({ ...n, x: at.get(n.id)?.[0] ?? n.x, y: at.get(n.id)?.[1] ?? n.y })) }), { layout: true });
-      camera.fit = true;
-      repaint.request();
-    } catch (e) {
-      toast(String(e), "error");
-    }
-  }, []);
-  const fit = useCallback(() => {
-    camera.fit = true;
-    repaint.request();
-  }, []);
-
   // -------------------------------------------------------------- keyboard
   useEffect(() => {
     const down = (e: KeyboardEvent) => {
-      if (isTyping(e.target) || document.querySelector("dialog[open]")) return;
-      const ctrl = e.ctrlKey || e.metaKey;
+      if (isTyping(e.target) || document.querySelector("dialog[open], .menu")) return;
       const key = e.key.toLowerCase();
       if (e.code === "Space") {
         space.current = true;
         if (canvas.current) canvas.current.style.cursor = "grab";
-      } else if (key === "delete" || key === "backspace") remove();
-      else if (key === "escape") select({ nodes: [], edges: [] });
-      else if (ctrl && key === "d") duplicateSelection();
-      else if (ctrl && key === "c") copySelection();
-      else if (ctrl && key === "v") clipboard && copyOf(clipboard);
-      else if (ctrl && key === "a") select({ nodes: scene.current?.scenario?.nodes.map((n) => n.id) ?? [], edges: [] });
-      else if (!ctrl && key === "f") fit();
-      else if (key.startsWith("arrow") && store.get().selection.nodes.length) {
+      } else if (key === "escape") select({ nodes: [], edges: [] });
+      else if (key.startsWith("arrow") && !e.ctrlKey && !e.altKey && store.get().selection.nodes.length) {
         const d = e.shiftKey ? 50 : 10;
         const [dx, dy] = key === "arrowleft" ? [-d, 0] : key === "arrowright" ? [d, 0] : key === "arrowup" ? [0, -d] : [0, d];
         move(new Set(store.get().selection.nodes), dx, dy, "nudge");
@@ -220,7 +163,7 @@ export function Studio() {
       removeEventListener("keydown", down);
       removeEventListener("keyup", up);
     };
-  }, [remove, duplicateSelection, copySelection, copyOf, fit]);
+  }, []);
 
   // --------------------------------------------------------------- pointer
   const local = (e: { clientX: number; clientY: number }): Point => {
@@ -400,20 +343,20 @@ export function Studio() {
       );
       if (n?.type === "server" || n?.type === "resource_pool")
         items.push({ label: t("action.clone_plus_one"), icon: "clone", run: () => void clonePlusOne(sc, n.id, t("bottleneck.variant", { name: n.name })) });
-      items.push("separator", { label: t("action.delete"), icon: "trash", shortcut: "Del", danger: true, run: remove });
+      items.push("separator", { label: t("action.delete"), icon: "trash", shortcut: "Del", danger: true, run: removeSelection });
     } else if (hit?.type === "edge") {
       select({ nodes: [], edges: [hit.id] });
       items.push(
         { label: t("menu.properties"), icon: "edit", run: () => store.set({ rightOpen: true }) },
         "separator",
-        { label: t("action.delete"), icon: "trash", shortcut: "Del", danger: true, run: remove },
+        { label: t("action.delete"), icon: "trash", shortcut: "Del", danger: true, run: removeSelection },
       );
     } else {
       for (const type of ["source", "queue", "server", "router", "resource_pool", "sink"] as const)
         items.push({ label: t("menu.add", { type: t(`node.${type}`) }), icon: type, run: () => add(type, w) });
       items.push(
         "separator",
-        { label: t("menu.paste"), icon: "copy", shortcut: "Ctrl+V", disabled: !clipboard, run: () => clipboard && copyOf(clipboard) },
+        { label: t("menu.paste"), icon: "copy", shortcut: "Ctrl+V", disabled: !canPaste(), run: paste },
         { label: t("studio.arrange"), icon: "layout", run: () => void arrange() },
         { label: t("studio.fit"), icon: "fit", shortcut: "F", run: fit },
       );
@@ -442,11 +385,11 @@ export function Studio() {
       )}
       <Banner scenario={scenario} issues={issues} />
       <div className="canvas-tools acrylic">
-        <Button icon="minus" kind="ghost" small title={t("studio.zoom_out")} onClick={() => step(1 / 1.25)} />
-        <button type="button" className="zoom" title={t("studio.zoom_reset")} onClick={() => step(1 / camera.zoom)}>
+        <Button icon="minus" kind="ghost" small title={t("studio.zoom_out")} onClick={() => zoomBy(1 / 1.25)} />
+        <button type="button" className="zoom" title={t("studio.zoom_reset")} onClick={() => zoomBy(1 / camera.zoom)}>
           {zoom} %
         </button>
-        <Button icon="plus" kind="ghost" small title={t("studio.zoom_in")} onClick={() => step(1.25)} />
+        <Button icon="plus" kind="ghost" small title={t("studio.zoom_in")} onClick={() => zoomBy(1.25)} />
         <Button icon="fit" kind="ghost" small title={`${t("studio.fit")} (F)`} onClick={fit} />
         <Button icon="layout" kind="ghost" small title={t("studio.arrange")} onClick={() => void arrange()} />
         <span className="divider" />
@@ -467,29 +410,6 @@ export function Studio() {
       {menu && <Menu {...menu} onClose={closeMenu} />}
     </div>
   );
-}
-
-function step(factor: number) {
-  zoomAt({ x: camera.width / 2, y: camera.height / 2 }, factor);
-  repaint.request();
-}
-const activeLocked = () => {
-  const { project } = store.get();
-  return !!project?.scenarios.find((s) => s.id === project.active_scenario)?.locked;
-};
-function mergeById<T extends { id: string }>(a: T[], b: T[]): T[] {
-  const ids = new Set(a.map((x) => x.id));
-  return [...a, ...b.filter((x) => !ids.has(x.id))];
-}
-function move(ids: Set<string>, dx: number, dy: number, merge?: string) {
-  edit((g) => [...ids].reduce((acc, id) => patchNode(acc, id, (n) => ({ ...n, x: n.x + dx, y: n.y + dy })), g), { layout: true, merge });
-}
-export function clonePlusOne(sc: Scenario, nodeId: string, name: string) {
-  const n = sc.nodes.find((x) => x.id === nodeId);
-  if (!n || (n.type !== "server" && n.type !== "resource_pool")) return Promise.resolve(undefined);
-  const s = n.config.schedule_id ? sc.schedules.find((x) => x.id === n.config.schedule_id) : undefined;
-  const now = s ? Math.max(1, ...s.values) : n.config.capacity;
-  return cloneWithCapacity(sc.id, [[nodeId, Math.round(now) + 1]], name, false);
 }
 
 /** Text of a connection: probability or condition of its router. */

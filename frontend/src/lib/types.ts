@@ -405,8 +405,10 @@ export interface ProjectView {
   path: string | null;
   revision: number;
   status: DocumentStatus;
+  /** False when there is no project: the start screen is shown. */
+  open: boolean;
 }
-export type ChangeKind = "model" | "layout" | "settings" | "create_scenario" | "delete_scenario" | "scenario_info" | "mcp" | "revert_mcp";
+export type ChangeKind = "model" | "layout" | "settings" | "create_scenario" | "delete_scenario" | "scenario_info" | "mcp" | "revert_mcp" | "restore";
 export interface DocumentStatus {
   dirty: boolean;
   undo: ChangeKind | null;
@@ -435,6 +437,8 @@ export interface Preferences {
   mcp_port: number;
   left_width: number;
   right_width: number;
+  startup: "home" | "last";
+  minimap: boolean;
 }
 export interface McpStatus {
   enabled: boolean;
@@ -470,4 +474,53 @@ export interface DensityPreview {
   discrete: boolean;
   points: [number, number][];
 }
-export type TemplateId = "blank" | "clinic" | "supermarket" | "factory" | "warehouse";
+
+export interface Thumbnail {
+  nodes: [string, number, number][];
+  edges: [number, number][];
+}
+export interface Recent {
+  path: string;
+  name: string;
+  at: number;
+  pinned: boolean;
+  exists: boolean;
+  thumb: Thumbnail;
+}
+/** Work that was not saved before the application ended. */
+export interface Recovery {
+  key: string;
+  path: string | null;
+  name: string;
+  at: number;
+  thumb: Thumbnail;
+}
+export type Sector = "health" | "retail" | "industry" | "logistics";
+export interface TemplateInfo {
+  id: string;
+  own: boolean;
+  name: string;
+  description: string;
+  sector: Sector | null;
+  thumb: Thumbnail;
+}
+export interface Library {
+  recents: Recent[];
+  recoveries: Recovery[];
+  templates: TemplateInfo[];
+}
+export interface OpenOutcome {
+  view: ProjectView | null;
+  recovery: Recovery | null;
+}
+export interface Version {
+  id: number;
+  at: number;
+  note: string;
+  bytes: number;
+}
+export interface ScenarioChange {
+  name: string;
+  state: "added" | "removed" | "changed" | "same";
+  changes: DiffEntry[];
+}

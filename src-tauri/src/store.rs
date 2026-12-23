@@ -1,7 +1,9 @@
-//! Local preferences and run history in a small SQLite database.
+//! Local preferences and run history in a small SQLite database. The lists of
+//! documents live in `library`, over the same database.
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -36,6 +38,9 @@ pub struct Preferences {
     pub mcp_port: u16,
     pub left_width: u32,
     pub right_width: u32,
+    /// `home` shows the start screen; `last` opens the latest project.
+    pub startup: String,
+    pub minimap: bool,
 }
 
 impl Default for Preferences {
@@ -51,6 +56,8 @@ impl Default for Preferences {
             mcp_port: flowaxis_mcp::DEFAULT_PORT,
             left_width: 215,
             right_width: 290,
+            startup: "home".into(),
+            minimap: true,
         }
     }
 }
@@ -66,6 +73,7 @@ impl Preferences {
         pick(&mut self.theme, &["dark", "light"]);
         pick(&mut self.accent, &["steel", "forest", "crimson", "graphite"]);
         pick(&mut self.number_format, &["es", "en"]);
+        pick(&mut self.startup, &["home", "last"]);
         self.decimals = self.decimals.min(4);
         self.max_threads = self.max_threads.min(256);
         if self.mcp_port < 1024 {
@@ -75,14 +83,6 @@ impl Preferences {
         self.right_width = self.right_width.clamp(240, 520);
         self
     }
-}
-
-/// Origin of the restored session.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SessionInfo {
-    pub path: Option<String>,
-    pub dirty: bool,
 }
 
 /// One line of the local run history.
@@ -103,7 +103,7 @@ pub struct HistoryEntry {
 
 pub struct Store {
     db: Mutex<Connection>,
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
 }
 
 impl Store {
@@ -114,19 +114,32 @@ impl Store {
         let schema = "PRAGMA journal_mode = WAL;
              PRAGMA cache_size = -512;
              CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, entry TEXT NOT NULL);";
+             CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, entry TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS recents (path TEXT PRIMARY KEY, name TEXT NOT NULL, at INTEGER NOT NULL,
+                 pinned INTEGER NOT NULL DEFAULT 0, thumb TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS recovery (key TEXT PRIMARY KEY, path TEXT, name TEXT NOT NULL, at INTEGER NOT NULL,
+                 thumb TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS versions (id INTEGER PRIMARY KEY, doc TEXT NOT NULL, at INTEGER NOT NULL,
+                 note TEXT NOT NULL, content TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS versions_doc ON versions (doc, id);";
         db.execute_batch(schema).map_err(|e| e.to_string())?;
         let _ = db.busy_timeout(std::time::Duration::from_secs(2));
         Ok(Self { db: Mutex::new(db), dir })
     }
 
-    fn get<T: for<'a> Deserialize<'a> + Default>(&self, key: &str) -> T {
+    /// Runs a query on the database.
+    pub(crate) fn with<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        f(&db).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn get<T: for<'a> Deserialize<'a> + Default>(&self, key: &str) -> T {
         let text: Option<String> = self.db.lock().ok().and_then(|db| {
             db.query_row("SELECT value FROM kv WHERE key = ?1", [key], |r| r.get(0)).optional().ok().flatten()
         });
         text.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
     }
-    fn set<T: Serialize>(&self, key: &str, value: &T) -> Result<(), String> {
+    pub(crate) fn set<T: Serialize>(&self, key: &str, value: &T) -> Result<(), String> {
         let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
         let db = self.db.lock().map_err(|e| e.to_string())?;
         db.execute("INSERT INTO kv (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = ?2", params![key, text])
@@ -139,16 +152,6 @@ impl Store {
     }
     pub fn set_preferences(&self, p: &Preferences) -> Result<(), String> {
         self.set("preferences", p)
-    }
-
-    pub fn session_file(&self) -> PathBuf {
-        self.dir.join("session.flowaxis")
-    }
-    pub fn session(&self) -> SessionInfo {
-        self.get("session")
-    }
-    pub fn set_session(&self, s: &SessionInfo) -> Result<(), String> {
-        self.set("session", s)
     }
 
     pub fn add_history(&self, e: &HistoryEntry) -> Result<(), String> {
@@ -177,7 +180,14 @@ impl Store {
 /// Writes a file through a temporary one, so a crash never truncates it.
 pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     let tmp = path.with_extension("flowaxis.tmp");
-    std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path)).map_err(|e| {
+    let write = || {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    };
+    write().map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("{}: {e}", path.display())
     })

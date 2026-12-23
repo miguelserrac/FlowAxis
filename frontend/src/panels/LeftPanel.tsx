@@ -1,14 +1,14 @@
 import { useRef, useState } from "react";
 import { useFormat } from "../lib/format";
 import { useT } from "../lib/i18n";
-import { NODE_TYPES } from "../lib/model";
-import { cloneScenario, deleteScenario, loadTemplate, selectScenario, setScenarioInfo, useApp } from "../lib/store";
-import type { NodeType, Scenario, TemplateId } from "../lib/types";
+import { NODE_GROUPS } from "../lib/model";
+import { cloneScenario, deleteScenario, selectScenario, setScenarioInfo, useApp, useScenario } from "../lib/store";
+import type { NodeType, Scenario } from "../lib/types";
+import { reveal } from "../studio/actions";
 import { palettePick } from "../studio/palette";
 import { Button, cx, Section, TextInput } from "../ui/controls";
+import { rank } from "../ui/Finder";
 import { Icon } from "../ui/icons";
-
-const TEMPLATES: TemplateId[] = ["clinic", "supermarket", "factory", "warehouse", "blank"];
 
 export function LeftPanel() {
   const t = useT();
@@ -17,13 +17,10 @@ export function LeftPanel() {
   return (
     <>
       {view === "studio" && (
-        <Section title={t("left.blocks")}>
-          <div className="palette">
-            {NODE_TYPES.map((n) => (
-              <PaletteItem key={n} type={n} />
-            ))}
-          </div>
-        </Section>
+        <>
+          <Palette />
+          <Outline />
+        </>
       )}
       <Section title={t("left.scenarios")}>
         <ul className="scenarios">
@@ -32,17 +29,70 @@ export function LeftPanel() {
           ))}
         </ul>
       </Section>
-      <Section title={t("left.templates")}>
-        <div className="templates">
-          {TEMPLATES.map((id) => (
-            <button key={id} type="button" onClick={() => loadTemplate(id)}>
-              <strong>{t(`template.${id}`)}</strong>
-              <span>{t(`template.${id}_text`)}</span>
-            </button>
-          ))}
-        </div>
-      </Section>
     </>
+  );
+}
+
+function SearchBox({ value, onChange, label }: { value: string; onChange: (v: string) => void; label: string }) {
+  return (
+    <span className="input search">
+      <Icon name="search" size={13} />
+      <input type="text" spellCheck={false} value={value} placeholder={label} aria-label={label} onChange={(e) => onChange(e.target.value)} onKeyDown={(e) => e.key === "Escape" && onChange("")} />
+    </span>
+  );
+}
+
+/** Blocks by category. */
+function Palette() {
+  const t = useT();
+  const [query, setQuery] = useState("");
+  const shown = (types: readonly NodeType[]) => types.filter((n) => rank(`${t(`node.${n}`)} ${t(`node.${n}_text`)}`, query) < Infinity);
+  const groups = NODE_GROUPS.map((g) => ({ ...g, types: shown(g.types) })).filter((g) => g.types.length);
+  return (
+    <Section title={t("left.blocks")}>
+      <SearchBox value={query} onChange={setQuery} label={t("left.search_blocks")} />
+      {groups.map((g) => (
+        <div key={g.id} className="palette-group">
+          <h4>{t(`blocks.${g.id}`)}</h4>
+          <div className="palette">
+            {g.types.map((n) => (
+              <PaletteItem key={n} type={n} />
+            ))}
+          </div>
+        </div>
+      ))}
+      {!groups.length && <p className="note">{t("finder.none")}</p>}
+    </Section>
+  );
+}
+
+/** Every block of the model, to jump to it. */
+function Outline() {
+  const t = useT();
+  const nodes = useScenario()?.nodes;
+  const selected = useApp((s) => s.selection.nodes);
+  const issues = useApp((s) => s.issues);
+  const [query, setQuery] = useState("");
+  const list = (nodes ?? []).filter((n) => rank(`${n.name} ${t(`node.${n.type}`)}`, query) < Infinity);
+  return (
+    <Section title={t("left.outline")}>
+      {(nodes?.length ?? 0) > 12 && <SearchBox value={query} onChange={setQuery} label={t("finder.blocks")} />}
+      <ul className="outline">
+        {list.map((n) => {
+          const issue = issues.find((i) => i.node_id === n.id && i.severity === "error") ?? issues.find((i) => i.node_id === n.id);
+          return (
+            <li key={n.id}>
+              <button type="button" className={cx(selected.includes(n.id) && "active")} title={`${n.name} · ${t(`node.${n.type}`)}`} onClick={() => reveal(n.id)}>
+                <Icon name={n.type} size={14} />
+                <span>{n.name}</span>
+                {issue && <i className={cx("issue-dot", issue.severity)} />}
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+      {!nodes?.length && <p className="note">{t("left.no_blocks")}</p>}
+    </Section>
   );
 }
 

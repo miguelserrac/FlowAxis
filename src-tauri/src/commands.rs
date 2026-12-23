@@ -1,12 +1,14 @@
 //! Commands available to the interface. Each one validates its input through
 //! the hub; the web view never touches files, sockets or processes itself.
 
+use crate::library::{compare_versions, has_extension, read_document, recovery_key, Recent, Recovery, ScenarioChange, Version, EXTENSION};
 use crate::session::lang_of;
 use crate::store::{write_atomic, HistoryEntry, Preferences};
 use crate::App;
 use flowaxis_core::compare::{diff_scenarios, DiffEntry};
 use flowaxis_core::dist::{density_preview, DensityPreview};
-use flowaxis_core::templates::{build, Template};
+use flowaxis_core::diagram::{thumbnail, Thumbnail};
+use flowaxis_core::templates::{build, Sector, Template};
 use flowaxis_core::*;
 use flowaxis_mcp::history::ChangeKind;
 use flowaxis_mcp::hub::{DocumentStatus, ProjectView};
@@ -14,6 +16,7 @@ use flowaxis_mcp::live::{LiveCommand, LiveStatus};
 use flowaxis_mcp::{Hub, Origin};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
@@ -201,57 +204,334 @@ pub fn live_control(app: State<'_, App>, action: LiveAction) {
 
 // ---------------------------------------------------------------------- files
 
-pub fn open_path(hub: &Hub, path: &Path) -> Res<ProjectView> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    hub.open(persist::from_json(&text)?, Some(path.to_path_buf()))
+/// Page with the published versions, opened only when the user asks for it.
+const RELEASES: &str = "https://github.com/miguelserrac/FlowAxis/releases";
+
+#[derive(Serialize)]
+pub struct TemplateInfo {
+    pub id: String,
+    /// Made by the user, instead of included with the application.
+    pub own: bool,
+    pub name: String,
+    pub description: String,
+    pub sector: Option<Sector>,
+    pub thumb: Thumbnail,
+}
+
+/// Everything the start screen shows.
+#[derive(Serialize)]
+pub struct Library {
+    pub recents: Vec<Recent>,
+    pub recoveries: Vec<Recovery>,
+    pub templates: Vec<TemplateInfo>,
 }
 
 #[tauri::command]
-pub fn load_template(app: State<'_, App>, template: Template) -> Res<ProjectView> {
-    app.hub.open(build(template, lang_of(&app.store.preferences().lang)), None)
+pub async fn library(app: AppHandle) -> Res<Library> {
+    let state = app.state::<App>();
+    let lang = lang_of(&state.store.preferences().lang);
+    let mut templates: Vec<TemplateInfo> = Template::ALL
+        .iter()
+        .map(|t| {
+            let p = build(*t, lang);
+            TemplateInfo {
+                id: serde_json::to_value(t).ok().and_then(|v| v.as_str().map(Into::into)).unwrap_or_default(),
+                own: false,
+                name: p.meta.name.clone(),
+                description: p.meta.description.clone(),
+                sector: t.sector(),
+                thumb: p.scenarios.first().map(thumbnail).unwrap_or_default(),
+            }
+        })
+        .collect();
+    templates.extend(state.store.own_templates().into_iter().map(|t| TemplateInfo {
+        id: t.id,
+        own: true,
+        name: t.name,
+        description: t.description,
+        sector: None,
+        thumb: t.thumb,
+    }));
+    // The copy of the document that is open now is not something to recover.
+    let current = state.session.current_copy();
+    let recoveries = state.store.recoveries()?.into_iter().filter(|r| Some(&r.key) != current.as_ref()).collect();
+    Ok(Library { recents: state.store.recents()?, recoveries, templates })
 }
 
-/// Opens a document. Without a path, asks for it; `None` means cancelled.
+/// Starts an untitled project from a template, included or own.
 #[tauri::command]
-pub async fn open_project(app: AppHandle, path: Option<String>) -> Res<Option<ProjectView>> {
-    let chosen = match path {
-        // Paths only come from the operating system (double click on a file).
-        Some(p) if p.ends_with(".flowaxis") => Some(PathBuf::from(p)),
-        Some(_) => return Err("only .flowaxis files can be opened".into()),
-        None => {
-            let a = app.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                a.dialog().file().add_filter("FlowAxis", &["flowaxis"]).blocking_pick_file()
-            })
-            .await
-            .map_err(|e| e.to_string())?
-            .and_then(|f| f.into_path().ok())
-        }
+pub fn new_project(app: State<'_, App>, template: String, own: bool) -> Res<ProjectView> {
+    let project = if own {
+        read_document(&app.store.template_file(&template)?)?
+    } else {
+        let t: Template = serde_json::from_value(template.into()).map_err(|_| "unknown template")?;
+        build(t, lang_of(&app.store.preferences().lang))
     };
-    chosen.map(|p| open_path(&app.state::<App>().hub, &p)).transpose()
+    app.session.open(&app.hub, project, None)?;
+    app.hub.view()
+}
+
+#[derive(Default, Serialize)]
+pub struct OpenOutcome {
+    pub view: Option<ProjectView>,
+    /// The file has newer unsaved work: the user decides which one to open.
+    pub recovery: Option<Recovery>,
+}
+
+type Filter = (&'static str, &'static [&'static str]);
+const DOCUMENT: Filter = ("FlowAxis", &[EXTENSION]);
+
+/// Shows the system dialog without blocking the interface.
+async fn pick_file(app: &AppHandle, (name, extensions): Filter) -> Res<Option<PathBuf>> {
+    let a = app.clone();
+    tauri::async_runtime::spawn_blocking(move || a.dialog().file().add_filter(name, extensions).blocking_pick_file())
+        .await
+        .map(|f| f.and_then(|f| f.into_path().ok()))
+        .map_err(|e| e.to_string())
+}
+
+/// Asks where to save; the path always has the extension of the filter.
+async fn pick_target(app: &AppHandle, name: &str, (filter, extensions): Filter) -> Res<Option<PathBuf>> {
+    let a = app.clone();
+    let clean: String = name.chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '-' }).collect();
+    let extension = extensions[0];
+    let file = format!("{}.{extension}", clean.trim());
+    tauri::async_runtime::spawn_blocking(move || a.dialog().file().add_filter(filter, extensions).set_file_name(file).blocking_save_file())
+        .await
+        .map(|f| {
+            f.and_then(|f| f.into_path().ok()).map(|p| match p.extension() {
+                Some(e) if e.eq_ignore_ascii_case(extension) => p,
+                _ => PathBuf::from(format!("{}.{extension}", p.display())),
+            })
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// Opens a document. Without a path, asks for it; an empty answer means
+/// cancelled.
+#[tauri::command]
+pub async fn open_project(app: AppHandle, path: Option<String>, ignore_recovery: bool) -> Res<OpenOutcome> {
+    let chosen = match path {
+        // Paths come from the recent files or from the operating system.
+        Some(p) if has_extension(Path::new(&p)) => Some(PathBuf::from(p)),
+        Some(_) => return Err("only .flowaxis files can be opened".into()),
+        None => pick_file(&app, DOCUMENT).await?,
+    };
+    let Some(path) = chosen else { return Ok(OpenOutcome::default()) };
+    let state = app.state::<App>();
+    if !ignore_recovery {
+        let key = recovery_key(&path.display().to_string());
+        let current = state.session.current_copy();
+        if let Some(r) = state.store.recoveries()?.into_iter().find(|r| r.key == key && Some(&r.key) != current.as_ref()) {
+            return Ok(OpenOutcome { view: None, recovery: Some(r) });
+        }
+    }
+    state.session.open_file(&state.hub, &path)?;
+    Ok(OpenOutcome { view: Some(state.hub.view()?), recovery: None })
+}
+
+#[tauri::command]
+pub fn recover_project(app: State<'_, App>, key: String) -> Res<ProjectView> {
+    app.session.recover(&app.hub, &key)?;
+    app.hub.view()
+}
+
+#[tauri::command]
+pub fn discard_recovery(app: State<'_, App>, key: String) -> Res<()> {
+    app.store.drop_recovery(&key)
 }
 
 /// Saves the document and returns its path; `None` means cancelled.
 #[tauri::command]
 pub async fn save_project(app: AppHandle, save_as: bool) -> Res<Option<String>> {
-    let view = app.state::<App>().hub.view()?;
-    let mut path = view.path.as_ref().filter(|_| !save_as).map(PathBuf::from);
-    if path.is_none() {
-        let a = app.clone();
-        let name: String =
-            view.project.meta.name.chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '-' }).collect();
-        path = tauri::async_runtime::spawn_blocking(move || {
-            a.dialog().file().add_filter("FlowAxis", &["flowaxis"]).set_file_name(format!("{}.flowaxis", name.trim())).blocking_save_file()
-        })
-        .await
-        .map_err(|e| e.to_string())?
-        .and_then(|f| f.into_path().ok())
-        .map(|p| if p.extension().is_some_and(|e| e == "flowaxis") { p } else { p.with_extension("flowaxis") });
-    }
+    let (path, name) = {
+        let state = app.state::<App>();
+        let s = state.hub.read()?;
+        (s.path.clone().filter(|_| !save_as), s.project.meta.name.clone())
+    };
+    let path = match path {
+        Some(p) => Some(p),
+        None => pick_target(&app, &name, DOCUMENT).await?,
+    };
     let Some(path) = path else { return Ok(None) };
+    let state = app.state::<App>();
+    state.session.save(&state.hub, &path).map(Some)
+}
+
+/// Writes a copy elsewhere and keeps working on the original.
+#[tauri::command]
+pub async fn save_copy(app: AppHandle) -> Res<Option<String>> {
+    let view = app.state::<App>().hub.view()?;
+    let Some(path) = pick_target(&app, &view.project.meta.name, DOCUMENT).await? else { return Ok(None) };
+    if view.path.as_ref().is_some_and(|p| recovery_key(p) == recovery_key(&path.display().to_string())) {
+        return Err("choose another name: that is the file you are working on".into());
+    }
+    crate::library::keep_old_format(&path)?;
     write_atomic(&path, &persist::to_json(&view.project)?)?;
-    app.state::<App>().hub.mark_saved(view.revision, path.clone())?;
     Ok(Some(path.display().to_string()))
+}
+
+/// Closes the project; the interface already asked about unsaved changes.
+#[tauri::command]
+pub fn close_project(app: State<'_, App>) -> Res<()> {
+    app.session.close(&app.hub)
+}
+
+/// The user preferred to keep the window open.
+#[tauri::command]
+pub fn stay(app: State<'_, App>) {
+    app.closing.store(false, Ordering::Relaxed);
+}
+
+/// Ends the application after giving up any unsaved change.
+#[tauri::command]
+pub fn quit(app: AppHandle) -> Res<()> {
+    let state = app.state::<App>();
+    state.session.forget()?;
+    state.hub.close()?;
+    app.exit(0);
+    Ok(())
+}
+
+// -------------------------------------------------------------- recent files
+
+#[tauri::command]
+pub fn pin_recent(app: State<'_, App>, path: String, pinned: bool) -> Res<()> {
+    app.store.pin_recent(&path, pinned)
+}
+
+#[tauri::command]
+pub fn forget_recent(app: State<'_, App>, path: String) -> Res<()> {
+    app.store.forget_recent(&path)
+}
+
+#[tauri::command]
+pub fn duplicate_recent(app: State<'_, App>, path: String) -> Res<String> {
+    if !app.store.is_recent(&path) {
+        return Err("unknown file".into());
+    }
+    app.store.duplicate_file(&path, if app.store.preferences().lang == "en" { "copy" } else { "copia" })
+}
+
+/// Shows a recent file in the file explorer.
+#[tauri::command]
+pub fn reveal_recent(app: State<'_, App>, path: String) -> Res<()> {
+    if !app.store.is_recent(&path) {
+        return Err("unknown file".into());
+    }
+    let p = Path::new(&path);
+    let folder = p.parent().unwrap_or(p);
+    #[cfg(windows)]
+    let command = {
+        use std::os::windows::process::CommandExt;
+        let mut c = std::process::Command::new("explorer.exe");
+        if p.is_file() {
+            // Explorer needs its own quoting. A path cannot contain quotes.
+            c.raw_arg(format!("/select,\"{path}\""));
+        } else {
+            c.arg(folder);
+        }
+        c
+    };
+    #[cfg(not(windows))]
+    let command = {
+        let mut c = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" });
+        c.arg(folder);
+        c
+    };
+    launch(command)
+}
+
+fn launch(mut c: std::process::Command) -> Res<()> {
+    c.spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Opens the page of published versions in the browser of the user.
+#[tauri::command]
+pub fn open_releases() -> Res<()> {
+    let mut c = if cfg!(windows) {
+        let mut c = std::process::Command::new("rundll32.exe");
+        c.arg("url.dll,FileProtocolHandler");
+        c
+    } else {
+        std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" })
+    };
+    c.arg(RELEASES);
+    launch(c)
+}
+
+// ------------------------------------------------------------------ versions
+
+fn saved_path(app: &App) -> Res<String> {
+    app.hub.read()?.path.as_ref().map(|p| p.display().to_string()).ok_or_else(|| "save the project first".into())
+}
+
+#[tauri::command]
+pub fn versions(app: State<'_, App>) -> Res<Vec<Version>> {
+    app.store.versions(&saved_path(&app)?)
+}
+
+/// Records the current content, saved or not, with a note.
+#[tauri::command]
+pub fn add_version(app: State<'_, App>, note: String) -> Res<()> {
+    app.store.add_version(&saved_path(&app)?, note.trim(), &app.hub.view()?.project)
+}
+
+#[tauri::command]
+pub fn note_version(app: State<'_, App>, id: i64, note: String) -> Res<()> {
+    app.store.note_version(&saved_path(&app)?, id, note.trim())
+}
+
+#[tauri::command]
+pub fn delete_version(app: State<'_, App>, id: i64) -> Res<()> {
+    app.store.delete_version(&saved_path(&app)?, id)
+}
+
+#[tauri::command]
+pub fn compare_version(app: State<'_, App>, id: i64) -> Res<Vec<ScenarioChange>> {
+    let old = app.store.read_version(&saved_path(&app)?, id)?;
+    Ok(compare_versions(&old, &app.hub.view()?.project))
+}
+
+/// Brings back an earlier version as one more change, which can be undone.
+#[tauri::command]
+pub fn restore_version(app: State<'_, App>, id: i64) -> Res<()> {
+    let old = app.store.read_version(&saved_path(&app)?, id)?;
+    app.hub.restore(old)
+}
+
+// ----------------------------------------------------------------- templates
+
+#[tauri::command]
+pub fn save_template(app: State<'_, App>, name: String, description: String) -> Res<()> {
+    app.store.save_template(&name, &description, &app.hub.view()?.project).map(|_| ())
+}
+
+#[tauri::command]
+pub fn rename_template(app: State<'_, App>, id: String, name: String, description: String) -> Res<()> {
+    app.store.rename_template(&id, &name, &description)
+}
+
+#[tauri::command]
+pub fn delete_template(app: State<'_, App>, id: String) -> Res<()> {
+    app.store.delete_template(&id)
+}
+
+#[tauri::command]
+pub async fn export_template(app: AppHandle, id: String) -> Res<Option<String>> {
+    let file = app.state::<App>().store.template_file(&id)?;
+    let name = read_document(&file)?.meta.name;
+    let Some(to) = pick_target(&app, &name, DOCUMENT).await? else { return Ok(None) };
+    std::fs::copy(&file, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+    Ok(Some(to.display().to_string()))
+}
+
+#[tauri::command]
+pub async fn import_template(app: AppHandle) -> Res<bool> {
+    let Some(from) = pick_file(&app, DOCUMENT).await? else { return Ok(false) };
+    let p = read_document(&from)?;
+    app.state::<App>().store.save_template(&p.meta.name, &p.meta.description, &p)?;
+    Ok(true)
 }
 
 // ---------------------------------------------------------------- preferences

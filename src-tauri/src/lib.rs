@@ -1,23 +1,30 @@
 //! FlowAxis desktop shell: window, commands, files and the MCP endpoint.
 
 mod commands;
+mod library;
 mod session;
 mod store;
 
 use flowaxis_mcp::bridge::Bridge;
 use flowaxis_mcp::http::Endpoint;
+use flowaxis_core::templates::{build, Template};
 use flowaxis_mcp::{EventSink, Hub, HubEvent};
+use session::Session;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use store::{data_dir, HistoryEntry, Store};
-use tauri::{AppHandle, Emitter, Manager, RunEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 
 /// State managed by Tauri.
 pub struct App {
     pub hub: Arc<Hub>,
     pub store: Arc<Store>,
+    pub session: Arc<Session>,
     pub endpoint: Mutex<McpState>,
+    /// The interface was asked whether the window can be closed.
+    pub closing: AtomicBool,
 }
 
 #[derive(Default)]
@@ -30,10 +37,22 @@ pub struct McpState {
 struct WindowSink {
     app: AppHandle,
     store: Arc<Store>,
+    session: Arc<Session>,
     hub: OnceLock<Weak<Hub>>,
 }
 
+/// Saves the document of a hub to the path it already has.
+fn save_in_place(hub: &OnceLock<Weak<Hub>>, session: &Session) -> Result<String, String> {
+    let h = hub.get().and_then(Weak::upgrade).ok_or("no document")?;
+    let path = h.read()?.path.clone().ok_or("the document has no path")?;
+    session.save(&h, &path)
+}
+
 impl EventSink for WindowSink {
+    fn save(&self) -> Result<String, String> {
+        save_in_place(&self.hub, &self.session)
+    }
+
     fn emit(&self, event: HubEvent) {
         match &event {
             HubEvent::LiveFrame(f) => {
@@ -105,7 +124,7 @@ impl App {
 
 /// First `.flowaxis` file among the command-line arguments.
 fn file_argument<S: AsRef<str>>(args: &[S]) -> Option<PathBuf> {
-    args.iter().map(|a| Path::new(a.as_ref())).find(|p| p.extension().is_some_and(|e| e == "flowaxis") && p.is_file()).map(Path::to_path_buf)
+    args.iter().map(|a| Path::new(a.as_ref())).find(|p| library::has_extension(p) && p.is_file()).map(Path::to_path_buf)
 }
 
 /// Starts the desktop application.
@@ -125,25 +144,41 @@ pub fn run() {
         .setup(|app| {
             let store = Arc::new(Store::open(data_dir())?);
             let prefs = store.preferences();
-            let sink = Arc::new(WindowSink { app: app.handle().clone(), store: store.clone(), hub: OnceLock::new() });
-            let (project, info) = session::load(&store);
-            let hub = Hub::new(project, sink.clone());
+            let session = Arc::new(Session::new(store.clone()));
+            let _ = store.adopt_old_session();
+            let sink = Arc::new(WindowSink { app: app.handle().clone(), store: store.clone(), session: session.clone(), hub: OnceLock::new() });
+            let hub = Hub::new(build(Template::Blank, session::lang_of(&prefs.lang)), sink.clone());
             let _ = sink.hub.set(Arc::downgrade(&hub));
-            session::restore(&hub, &info);
+            hub.close()?;
             hub.set_lang(session::lang_of(&prefs.lang));
             hub.set_max_threads(prefs.max_threads);
+            // Work to recover is always offered on the start screen first.
             let args: Vec<String> = std::env::args().skip(1).collect();
-            if let Some(p) = file_argument(&args) {
-                // An invalid file leaves the previous session untouched.
-                let _ = commands::open_path(&hub, &p);
+            let wanted = file_argument(&args)
+                .or_else(|| (prefs.startup == "last" && store.recoveries().is_ok_and(|r| r.is_empty())).then(|| session.last()).flatten());
+            if let Some(p) = wanted {
+                // An unreadable file leaves the start screen, where it is listed.
+                let _ = session.open_file(&hub, &p);
             }
-            autosave(Arc::downgrade(&hub), store.clone());
-            app.manage(App { hub, store, endpoint: Mutex::default() });
+            autosave(Arc::downgrade(&hub), session.clone());
+            app.manage(App { hub, store, session, endpoint: Mutex::default(), closing: AtomicBool::new(false) });
             let handle = app.handle().clone();
             tauri::async_runtime::block_on(async move {
                 handle.state::<App>().apply_mcp(prefs.mcp_enabled, prefs.mcp_port).await;
             });
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let Some(app) = window.try_state::<App>() else { return };
+                // The interface sends pending edits and asks about unsaved
+                // work. If it does not answer, closing again always works and
+                // the recovery copy keeps the changes.
+                if !app.closing.swap(true, Ordering::Relaxed) {
+                    api.prevent_close();
+                    let _ = window.emit("close-request", ());
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_state,
@@ -167,9 +202,32 @@ pub fn run() {
             commands::optimize,
             commands::cancel_job,
             commands::live_control,
-            commands::load_template,
+            commands::library,
+            commands::new_project,
             commands::open_project,
+            commands::recover_project,
+            commands::discard_recovery,
             commands::save_project,
+            commands::save_copy,
+            commands::close_project,
+            commands::stay,
+            commands::quit,
+            commands::pin_recent,
+            commands::forget_recent,
+            commands::duplicate_recent,
+            commands::reveal_recent,
+            commands::versions,
+            commands::add_version,
+            commands::note_version,
+            commands::delete_version,
+            commands::compare_version,
+            commands::restore_version,
+            commands::save_template,
+            commands::rename_template,
+            commands::delete_template,
+            commands::export_template,
+            commands::import_template,
+            commands::open_releases,
             commands::set_preferences,
             commands::history,
             commands::clear_history,
@@ -179,7 +237,7 @@ pub fn run() {
         Ok(app) => app.run(|handle, event| {
             if let RunEvent::Exit = event {
                 if let Some(a) = handle.try_state::<App>() {
-                    let _ = session::save(&a.hub, &a.store);
+                    let _ = a.session.keep(&a.hub);
                 }
             }
         }),
@@ -190,36 +248,31 @@ pub fn run() {
     }
 }
 
-/// Saves the session every few seconds, only when something changed.
-fn autosave(hub: Weak<Hub>, store: Arc<Store>) {
-    std::thread::spawn(move || {
-        let mut last = 0;
-        loop {
-            std::thread::sleep(Duration::from_secs(3));
-            let Some(h) = hub.upgrade() else { return };
-            let revision = h.read().map(|s| s.revision).unwrap_or(last);
-            if revision != last {
-                if let Ok(r) = session::save(&h, &store) {
-                    last = r;
-                }
-            }
-        }
+/// Keeps the recovery copy every few seconds, only when something changed.
+fn autosave(hub: Weak<Hub>, session: Arc<Session>) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(3));
+        let Some(h) = hub.upgrade() else { return };
+        let _ = session.keep(&h);
     });
 }
 
-/// Saves the session after every change made without a window.
+/// Keeps a recovery copy after every change made without a window.
 struct HeadlessSink {
-    store: Arc<Store>,
+    session: Arc<Session>,
     hub: OnceLock<Weak<Hub>>,
 }
 
 impl EventSink for HeadlessSink {
     fn emit(&self, event: HubEvent) {
-        if matches!(event, HubEvent::ProjectChanged { .. } | HubEvent::MonteCarlo { .. }) {
+        if matches!(event, HubEvent::ProjectChanged { .. } | HubEvent::MonteCarlo { .. } | HubEvent::Comparison { .. } | HubEvent::Optimization { .. }) {
             if let Some(h) = self.hub.get().and_then(Weak::upgrade) {
-                let _ = session::save(&h, &self.store);
+                let _ = self.session.keep(&h);
             }
         }
+    }
+    fn save(&self) -> Result<String, String> {
+        save_in_place(&self.hub, &self.session)
     }
 }
 
@@ -235,10 +288,15 @@ pub fn run_bridge(args: &[String]) -> i32 {
         .unwrap_or_else(|| store.preferences().mcp_port);
     let factory = Box::new(move || {
         let prefs = store.preferences();
-        let (project, info) = session::load(&store);
-        let sink = Arc::new(HeadlessSink { store: store.clone(), hub: OnceLock::new() });
-        let hub = Hub::new(project, sink.clone());
-        session::restore(&hub, &info);
+        let session = Arc::new(Session::new(store.clone()));
+        let sink = Arc::new(HeadlessSink { session: session.clone(), hub: OnceLock::new() });
+        let hub = Hub::new(build(Template::Blank, session::lang_of(&prefs.lang)), sink.clone());
+        // Continues where the latest session ended: unsaved work first.
+        let pending = store.recoveries().ok().and_then(|r| r.into_iter().next());
+        let resumed = pending.is_some_and(|r| session.recover(&hub, &r.key).is_ok());
+        if let Some(p) = session.last().filter(|_| !resumed) {
+            let _ = session.open_file(&hub, &p);
+        }
         let _ = sink.hub.set(Arc::downgrade(&hub));
         hub.set_lang(session::lang_of(&prefs.lang));
         hub.set_max_threads(prefs.max_threads);

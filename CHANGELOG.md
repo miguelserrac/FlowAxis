@@ -9,6 +9,18 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 > **Numeric results change with respect to 0.1.0.** Random values now belong to each entity instead of to each station, so the same seed gives different figures (with the same statistical meaning). Results stored by 0.1.0 are shown as out of date until they are run again.
 
+### Added
+- **Menu bar** (File, Edit, View, Simulation, Tools and Help) that works entirely with the keyboard, with every shortcut in view, and a **command palette** (`Ctrl+K`). `Ctrl+F` finds a block.
+- **Start screen** with recent files (thumbnail, search, pin, open folder, duplicate, remove; moved files are marked), a template gallery by sector, your own templates (save, rename, delete, import and export) and unsaved work to recover. Settings decide whether to start there or in the last project.
+- **Autosave for each project**: work that was not saved is offered again after a crash, also when its file is opened.
+- **Version history** on this computer: every save keeps a version, with an optional note, that can be compared and restored.
+- Project properties, *Save a copy*, and a `.flowaxis` file dropped on the window opens it.
+- The left panel shows the blocks by category with a search box and an outline of the model.
+
+### Changed
+- Project files use `schema_version: 2`. Files of 0.1.0 open as always, and a `.v1.bak` copy of the original is kept the first time they are saved.
+- Templates live in the start screen and always create a new untitled project.
+
 ### Fixed
 - **Deadlocks were silent.** Blocks that wait for each other in a circle (for example, rework through a small blocking queue) froze the replication while the indicators still looked healthy. They are now detected exactly, the replication stops, and the instant and the blocks involved are shown in Studio, Monte Carlo, Compare, Optimize and MCP. Loops that could lock are announced before simulating.
 - **Overload was silent.** A warning based on the traffic equations appears before simulating, and another one after the run when a queue keeps growing.

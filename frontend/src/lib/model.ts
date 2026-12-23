@@ -15,6 +15,13 @@ import type {
 
 export const HOUR = 3600;
 export const NODE_TYPES: NodeType[] = ["source", "queue", "server", "router", "resource_pool", "sink"];
+/** Categories of the palette. */
+export const NODE_GROUPS = [
+  { id: "flow", types: ["source", "sink", "router"] },
+  { id: "waiting", types: ["queue"] },
+  { id: "work", types: ["server"] },
+  { id: "resources", types: ["resource_pool"] },
+] as const satisfies readonly { id: string; types: readonly NodeType[] }[];
 export const DISTRIBUTIONS: DistributionType[] = [
   "deterministic",
   "exponential",

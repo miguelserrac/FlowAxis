@@ -2,12 +2,13 @@
 // first for immediate feedback and then sent, validated and confirmed.
 
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { camera } from "../studio/camera";
 import { createStore, useStore } from "./create";
 import { translate, type Key } from "./i18n";
 import { ipc } from "./ipc";
-import { live, onFrame, setLiveIndex } from "./live";
+import { hud, live, onFrame, setLiveIndex } from "./live";
 import { pruneGraph } from "./model";
 import type {
   ChangeKind,
@@ -16,6 +17,7 @@ import type {
   HubEvent,
   Issue,
   JobKind,
+  Library,
   LiveIndex,
   McpStatus,
   Meta,
@@ -23,10 +25,11 @@ import type {
   Preferences,
   Project,
   ProjectView,
+  Recovery,
   Scenario,
   Settings,
   StateFrame,
-  TemplateId,
+  TemplateInfo,
 } from "./types";
 
 export type View = "studio" | "monte_carlo" | "compare" | "optimize" | "resources" | "settings";
@@ -41,11 +44,17 @@ export interface Toast {
 }
 export type Dialog =
   | { type: "locked"; edit: Edit }
-  | { type: "discard"; proceed: () => void };
+  | { type: "discard"; proceed: () => void }
+  | { type: "recovery"; recovery: Recovery }
+  | { type: "properties" | "versions" | "shortcuts" | "about" }
+  | { type: "template"; template?: TemplateInfo };
+
+/** Section of the start screen. */
+export type HomeSection = "start" | "new" | "open" | "settings";
 
 export type Edit = (g: Graph) => Graph;
 
-interface State {
+export interface State {
   ready: boolean;
   fatal: string | null;
   project: Project | null;
@@ -53,6 +62,13 @@ interface State {
   /** Unsaved changes and what can be undone, as told by the core. */
   status: DocumentStatus;
   view: View;
+  /** Start screen shown over the open project; always there without one. */
+  home: HomeSection | null;
+  library: Library;
+  /** Search box open over the workspace. */
+  finder: "blocks" | "commands" | null;
+  /** A file is being dragged over the window. */
+  dropping: boolean;
   selection: Selection;
   issues: Issue[];
   prefs: Preferences;
@@ -81,6 +97,10 @@ export const store = createStore<State>({
   path: null,
   status: { dirty: false, undo: null, redo: null, mcp_undo: 0 },
   view: "studio",
+  home: null,
+  library: { recents: [], recoveries: [], templates: [] },
+  finder: null,
+  dropping: false,
   selection: NO_SELECTION,
   issues: [],
   prefs: {
@@ -94,6 +114,8 @@ export const store = createStore<State>({
     mcp_port: 7420,
     left_width: 215,
     right_width: 290,
+    startup: "home",
+    minimap: true,
   },
   mcp: { enabled: false, running: false, port: 7420, error: null, executable: "FlowAxis.exe" },
   mcpPulse: 0,
@@ -117,6 +139,11 @@ export const useScenario = (): Scenario | null => useApp((s) => activeOf(s.proje
 export const useSettings = (): Settings | null => useApp((s) => s.project?.settings ?? null);
 
 // ------------------------------------------------------------- notifications
+
+/** Name of the document as shown to the user. */
+export const fileName = (path: string | null, project: Project) => path?.split(/[\\/]/).pop() ?? untitled(project.meta.name);
+/** "Untitled · Clinic"; a blank project is already called untitled. */
+export const untitled = (name: string) => (name.toLowerCase().includes(t("file.untitled").toLowerCase()) ? name : `${t("file.untitled")} · ${name}`);
 
 let toastId = 0;
 export function toast(text: string, tone: Toast["tone"] = "info") {
@@ -143,6 +170,11 @@ async function run<T>(f: () => Promise<T>): Promise<T | undefined> {
 // ------------------------------------------------------------------ document
 
 function applyView(v: ProjectView, keepSelection = true) {
+  if (!v.open) {
+    store.set((s) => ({ project: null, path: null, status: v.status, selection: NO_SELECTION, issues: [], home: s.home ?? "start", liveError: null }));
+    void refreshLibrary();
+    return;
+  }
   const active = activeOf(v.project);
   const nodes = new Set(active?.nodes.map((n) => n.id));
   const edges = new Set(active?.edges.map((e) => e.id));
@@ -261,6 +293,9 @@ async function travel(go: () => Promise<ChangeKind | null>) {
     if (await go()) await refresh();
   });
 }
+/** Whether playback, steps and speeds make sense now. */
+export const canPlay = () => hud.get().ready && store.get().project !== null;
+
 /** Undoes the latest change of the project, whatever view it was made in. */
 export const undo = () => travel(ipc.undo);
 export const redo = () => travel(ipc.redo);
@@ -338,39 +373,89 @@ export async function setPreferences(change: Partial<Preferences>) {
 
 // --------------------------------------------------------------------- files
 
+/** Reads recent files, recovered work and templates again. */
+export const refreshLibrary = () => ipc.library().then((library) => store.set({ library }), fail);
+
 /** Asks before losing unsaved work. */
-function guarded(proceed: () => void) {
-  if (store.get().status.dirty) store.set({ dialog: { type: "discard", proceed } });
+async function guarded(proceed: () => void) {
+  // The latest keystrokes also count as unsaved work.
+  await flush().catch(fail);
+  if (store.get().project && store.get().status.dirty) store.set({ dialog: { type: "discard", proceed } });
   else proceed();
 }
 function opened(v: ProjectView) {
   camera.fit = true;
-  store.set({ scheduleId: null });
+  store.set({ scheduleId: null, home: null, dialog: null, view: "studio" });
   applyView(v, false);
+  void refreshLibrary();
 }
-export const openProject = (path?: string) =>
-  guarded(
-    () =>
-      void run(async () => {
-        const v = await ipc.open(path);
-        if (v) opened(v);
-      }),
-  );
-export const loadTemplate = (id: TemplateId) =>
-  guarded(
-    () =>
-      void run(async () => {
-        opened(await ipc.loadTemplate(id));
-        store.set({ view: "studio" });
-      }),
-  );
+async function openNow(path: string | undefined, ignoreRecovery: boolean) {
+  await run(async () => {
+    const r = await ipc.open(path, ignoreRecovery);
+    if (r.recovery) store.set({ dialog: { type: "recovery", recovery: r.recovery } });
+    else if (r.view) opened(r.view);
+  });
+  // A file that failed to open may no longer exist.
+  if (path && store.get().home) void refreshLibrary();
+}
+export const openProject = (path?: string) => guarded(() => void openNow(path, false));
+
+/** Answers whether to continue with the unsaved work or with the file. */
+export function resolveRecovery(how: "recover" | "file") {
+  const { dialog } = store.get();
+  if (dialog?.type !== "recovery") return;
+  store.set({ dialog: null });
+  if (how === "recover") recoverProject(dialog.recovery.key);
+  else if (dialog.recovery.path) void openNow(dialog.recovery.path, true);
+}
+export const recoverProject = (key: string) => guarded(() => void run(async () => opened(await ipc.recover(key))));
+export const newProject = (template = "blank", own = false) => guarded(() => void run(async () => opened(await ipc.newProject(template, own))));
+
 export const saveProject = (saveAs = false) =>
   run(async () => {
+    if (!store.get().project) return false;
     const path = await ipc.save(saveAs);
     if (!path) return false;
     await refresh();
+    void refreshLibrary();
     toast(t("toast.saved"));
     return true;
+  });
+export const saveCopy = () =>
+  run(async () => {
+    const path = await ipc.saveCopy();
+    if (path) toast(t("toast.copy_saved", { path }));
+  });
+export const closeProject = () =>
+  guarded(
+    () =>
+      void run(async () => {
+        await ipc.close();
+        store.set({ home: "start" });
+        await refresh();
+      }),
+  );
+/** Leaves the application, after asking about unsaved changes. */
+export const quit = () => guarded(() => void ipc.quit().catch(fail));
+
+/** Closes the open dialog; the window was perhaps waiting for the answer. */
+export function closeDialog() {
+  store.set({ dialog: null });
+  void ipc.stay().catch(fail);
+}
+
+/** Runs an action over the lists of the start screen and reads them again. */
+export const manage = <T>(f: () => Promise<T>) =>
+  run(async () => {
+    const r = await f();
+    await refreshLibrary();
+    return r;
+  });
+export const restoreVersion = (id: number) =>
+  run(async () => {
+    await ipc.restoreVersion(id);
+    await refresh();
+    toast(t("toast.restored"));
   });
 
 // -------------------------------------------------------------- calculations
@@ -450,7 +535,19 @@ export async function start() {
     await Promise.all([
       listen<HubEvent>("hub", (e) => onHub(e.payload)),
       listen<StateFrame>("live-frame", (e) => onFrame(e.payload)),
-      listen<string>("open-request", (e) => openProject(e.payload)),
+      listen<string>("open-request", (e) => void openProject(e.payload)),
+      listen("close-request", () => void quit()),
+      getCurrentWebview().onDragDropEvent((e) => {
+        const p = e.payload;
+        if (p.type === "enter") store.set({ dropping: true });
+        else if (p.type === "leave") store.set({ dropping: false });
+        else if (p.type === "drop") {
+          store.set({ dropping: false });
+          const file = p.paths.find((x) => x.toLowerCase().endsWith(".flowaxis"));
+          if (file) void openProject(file);
+          else if (p.paths.length) toast(t("toast.drop_unknown"), "error");
+        }
+      }),
     ]);
     const s = await ipc.state();
     live.speed = s.live.speed;
@@ -464,8 +561,7 @@ export async function start() {
   let title = "";
   const retitle = () => {
     const { project, path, status } = store.get();
-    const file = path?.split(/[\\/]/).pop() ?? project?.meta.name ?? "";
-    const next = `${status.dirty ? "● " : ""}${file ? `${file} — ` : ""}FlowAxis`;
+    const next = `${status.dirty ? "● " : ""}${project ? `${fileName(path, project)} — ` : ""}FlowAxis`;
     if (next !== title) {
       title = next;
       document.title = next;

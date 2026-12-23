@@ -55,6 +55,16 @@ export function SettingsView() {
                 ))}
               </div>
             </div>
+            <Field label={t("settings.startup")}>
+              <Segmented
+                value={prefs.startup}
+                options={[
+                  { value: "home", label: t("settings.startup_home") },
+                  { value: "last", label: t("settings.startup_last") },
+                ]}
+                onChange={(startup) => set({ startup })}
+              />
+            </Field>
             <Field label={t("settings.numbers")}>
               <Segmented
                 value={prefs.number_format}

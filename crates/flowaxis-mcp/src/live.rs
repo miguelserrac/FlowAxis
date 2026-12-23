@@ -27,6 +27,8 @@ pub enum LiveCommand {
     /// Loads a model; `restart` returns to time zero, otherwise the new model
     /// is replayed up to the current instant with the same random streams.
     Load { model: Box<LiveModel>, restart: bool },
+    /// Forgets the model: nothing is open.
+    Unload,
     Play,
     Pause,
     Step,
@@ -126,6 +128,9 @@ impl Worker {
                 let time = self.sim.as_ref().filter(|_| !restart).map_or(0.0, LiveSim::time);
                 self.model = Some(*model);
                 self.build(time);
+            }
+            LiveCommand::Unload => {
+                (self.model, self.sim, self.playing) = (None, None, false);
             }
             LiveCommand::Play => self.playing = self.sim.is_some(),
             LiveCommand::Pause => self.playing = false,

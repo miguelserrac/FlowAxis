@@ -8,6 +8,7 @@
 pub mod bottleneck;
 pub mod compare;
 pub mod compile;
+pub mod diagram;
 pub mod dist;
 pub mod edit;
 pub mod engine;

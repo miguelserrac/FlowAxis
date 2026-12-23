@@ -28,6 +28,8 @@ pub enum ChangeKind {
     ScenarioInfo,
     Mcp,
     RevertMcp,
+    /// An earlier version of the document was brought back.
+    Restore,
 }
 
 struct Slot {
@@ -105,6 +107,8 @@ impl Entry {
     fn swap(&mut self, p: &mut Project, content: &mut u64) {
         if let Some(m) = &mut self.meta {
             std::mem::swap(m, &mut p.meta);
+            // The dates belong to the file, not to its content.
+            (p.meta.created, p.meta.modified) = (m.created, m.modified);
         }
         if let Some(s) = &mut self.settings {
             std::mem::swap(s, &mut p.settings);

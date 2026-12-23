@@ -55,3 +55,14 @@ export function fitTo(r: Rect | null) {
   camera.x = r.x + r.w / 2 - camera.width / 2 / camera.zoom;
   camera.y = r.y + r.h / 2 - h / 2 / camera.zoom;
 }
+/** Moves the view so that a block is in the middle, at a readable size. */
+export function centerOn(r: Rect) {
+  camera.target = null;
+  camera.fit = false;
+  camera.fitted = false;
+  camera.zoom = Math.max(camera.zoom, 0.8);
+  // The canvas may not be on screen yet.
+  const [w, h] = [camera.width || innerWidth * 0.6, camera.height || innerHeight * 0.7];
+  camera.x = r.x + r.w / 2 - w / 2 / camera.zoom;
+  camera.y = r.y + r.h / 2 - h / 2 / camera.zoom;
+}

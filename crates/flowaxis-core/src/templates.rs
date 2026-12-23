@@ -23,6 +23,31 @@ pub enum Lang {
     En,
 }
 
+/// Kind of business a template belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Sector {
+    Health,
+    Retail,
+    Industry,
+    Logistics,
+}
+
+impl Template {
+    /// Every template except the blank project.
+    pub const ALL: [Template; 4] = [Template::Clinic, Template::Supermarket, Template::Factory, Template::Warehouse];
+
+    pub fn sector(self) -> Option<Sector> {
+        match self {
+            Template::Blank => None,
+            Template::Clinic => Some(Sector::Health),
+            Template::Supermarket => Some(Sector::Retail),
+            Template::Factory => Some(Sector::Industry),
+            Template::Warehouse => Some(Sector::Logistics),
+        }
+    }
+}
+
 const MIN: f64 = 60.0;
 
 struct Builder {

@@ -2,34 +2,19 @@ import { useEffect, useState } from "react";
 import { clockText } from "../lib/format";
 import { useT } from "../lib/i18n";
 import { useHud } from "../lib/live";
-import { cloneScenario, liveControl, openProject, saveProject, selectScenario, setView, undoMcp, useApp, useScenario } from "../lib/store";
+import { cloneScenario, liveControl, selectScenario, setView, undoMcp, useApp, useScenario } from "../lib/store";
 import { Button, cx, Select } from "../ui/controls";
-import { Icon, Logo } from "../ui/icons";
+import { Icon } from "../ui/icons";
 
-const SPEEDS = [1, 5, 20, 100, 0];
+export const SPEEDS = [1, 5, 20, 100, 0];
 
 export function CommandBar() {
   const t = useT();
   const project = useApp((s) => s.project);
-  const path = useApp((s) => s.path);
-  const dirty = useApp((s) => s.status.dirty);
   const scenario = useScenario();
-  const file = path?.split(/[\\/]/).pop() ?? project?.meta.name ?? "";
   return (
     <header className="command-bar">
       <div className="bar-group">
-        <span className="brand">
-          <Logo />
-          FlowAxis
-        </span>
-        <span className="file" title={path ?? t("file.unsaved")}>
-          {file}
-          {dirty && <i className="dirty" title={t("file.modified")} />}
-        </span>
-        <Button icon="open" kind="ghost" title={`${t("action.open")} (Ctrl+O)`} onClick={() => openProject()} />
-        <Button icon="save" kind="ghost" title={`${t("action.save")} (Ctrl+S)`} onClick={() => void saveProject()} />
-        <Button icon="save_as" kind="ghost" title={`${t("action.save_as")} (Ctrl+Shift+S)`} onClick={() => void saveProject(true)} />
-        <span className="divider" />
         {project && scenario && (
           <>
             {scenario.locked && (
@@ -52,7 +37,6 @@ export function CommandBar() {
       <LiveControls />
       <div className="bar-group end">
         <McpPill />
-        <Button icon="settings" kind="ghost" title={t("view.settings")} onClick={() => setView("settings")} />
       </div>
     </header>
   );
@@ -80,7 +64,7 @@ function LiveControls() {
             onClick={() => liveControl({ speed: s })}
             title={s === 0 ? t("live.max_hint") : t("live.speed_hint", { n: s })}
           >
-            {s === 0 ? "Max" : `x${s}`}
+            {s === 0 ? t("live.max") : `x${s}`}
           </button>
         ))}
       </div>

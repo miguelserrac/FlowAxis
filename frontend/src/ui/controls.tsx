@@ -155,6 +155,7 @@ export function TextInput({
   autoFocus,
   label,
   onDone,
+  empty,
 }: {
   value: string;
   onChange: (v: string) => void;
@@ -162,11 +163,13 @@ export function TextInput({
   autoFocus?: boolean;
   label?: string;
   onDone?: () => void;
+  /** The text can be left blank. */
+  empty?: boolean;
 }) {
   const [text, setText] = useState<string | null>(null);
   const cancelled = useRef(false);
   const commit = () => {
-    if (!cancelled.current && text !== null && text.trim() && text !== value) onChange(text.trim());
+    if (!cancelled.current && text !== null && (empty || text.trim()) && text !== value) onChange(text.trim());
     cancelled.current = false;
     setText(null);
     onDone?.();
@@ -300,76 +303,177 @@ export function Section({
   );
 }
 
+let byKeyboard = false;
+if (typeof addEventListener === "function") {
+  addEventListener("keydown", () => (byKeyboard = true), true);
+  addEventListener("pointerdown", () => (byKeyboard = false), true);
+  addEventListener("pointermove", () => (byKeyboard = false), true);
+}
+
 export interface MenuItem {
   label: string;
   icon?: IconName;
   shortcut?: string;
   danger?: boolean;
   disabled?: boolean;
-  run: () => void;
+  checked?: boolean;
+  /** Secondary text at the right. */
+  detail?: string;
+  /** Opens another menu instead of running an action. */
+  items?: MenuEntry[];
+  run?: () => void;
 }
 export type MenuEntry = MenuItem | "separator";
 
-/** Floating menu kept inside the window. */
-export function Menu({ x, y, items, onClose }: { x: number; y: number; items: MenuEntry[]; onClose: () => void }) {
+/**
+ * Floating menu kept inside the window. Arrow keys move, a letter jumps to the
+ * next item that starts with it, and `onSide` lets a menu bar move to its
+ * neighbours.
+ */
+export function Menu({
+  x,
+  y,
+  items,
+  onClose,
+  onSide,
+  owner,
+  nested,
+}: {
+  x: number;
+  y: number;
+  items: MenuEntry[];
+  /** `done` is true when an action was chosen. */
+  onClose: (done: boolean) => void;
+  onSide?: (direction: 1 | -1) => void;
+  /** Element that opened the menu: pressing it does not count as outside. */
+  owner?: React.RefObject<HTMLElement | null>;
+  nested?: number;
+}) {
   const ref = useRef<HTMLDivElement>(null);
   const [at, setAt] = useState({ x, y });
+  const [sub, setSub] = useState<{ index: number; x: number; y: number; left: number } | null>(null);
   useLayoutEffect(() => {
     const r = ref.current?.getBoundingClientRect();
-    if (r) setAt({ x: Math.min(x, innerWidth - r.width - 6), y: Math.min(y, innerHeight - r.height - 6) });
-    ref.current?.focus();
-  }, [x, y]);
+    if (!r) return;
+    // A nested menu without room at the right opens at the left.
+    const over = nested !== undefined && x + r.width > innerWidth - 6;
+    setAt({ x: Math.max(6, over ? nested - r.width : Math.min(x, innerWidth - r.width - 6)), y: Math.max(6, Math.min(y, innerHeight - r.height - 6)) });
+    // With the keyboard the first item is ready; with the mouse nothing is chosen yet.
+    const first = byKeyboard ? ref.current?.querySelector<HTMLButtonElement>(":scope > button:not(:disabled)") : null;
+    (first ?? ref.current)?.focus();
+  }, [x, y, nested]);
   useEffect(() => {
+    if (nested !== undefined) return;
     const close = (e: Event) => {
-      if (!ref.current?.contains(e.target as globalThis.Node)) onClose();
+      const el = e.target as HTMLElement;
+      if (!el.closest?.(".menu") && !owner?.current?.contains(el)) onClose(false);
     };
-    const key = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    const leave = () => onClose(false);
     addEventListener("pointerdown", close, true);
-    addEventListener("keydown", key);
-    addEventListener("blur", onClose);
+    addEventListener("blur", leave);
     return () => {
       removeEventListener("pointerdown", close, true);
-      removeEventListener("keydown", key);
-      removeEventListener("blur", onClose);
+      removeEventListener("blur", leave);
     };
-  }, [onClose]);
+  }, [onClose, owner, nested]);
+
+  const buttons = () => [...(ref.current?.querySelectorAll<HTMLButtonElement>(":scope > button:not(:disabled)") ?? [])];
+  const openSub = (index: number, el: HTMLElement) => {
+    const r = el.getBoundingClientRect();
+    setSub({ index, x: r.right + 2, y: r.top - 5, left: r.left - 2 });
+  };
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    const list = buttons();
+    const now = list.indexOf(document.activeElement as HTMLButtonElement);
+    const go = (i: number) => list[(i + list.length) % list.length]?.focus();
+    const item = items[Number((document.activeElement as HTMLElement | null)?.dataset.index)];
+    if (e.key === "ArrowDown") go(now + 1);
+    else if (e.key === "ArrowUp") go(now < 0 ? -1 : now - 1);
+    else if (e.key === "Home") go(0);
+    else if (e.key === "End") go(-1);
+    else if (e.key === "Escape") onClose(false);
+    else if (e.key === "ArrowRight") {
+      if (item && item !== "separator" && item.items) openSub(items.indexOf(item), document.activeElement as HTMLElement);
+      else onSide?.(1);
+    } else if (e.key === "ArrowLeft") {
+      if (nested !== undefined) onClose(false);
+      else onSide?.(-1);
+    } else if (e.key.length === 1 && !e.ctrlKey && !e.altKey && e.key !== " ") {
+      const starts = (b: HTMLButtonElement) => b.querySelector("span:not(.icon-gap)")?.textContent?.toLowerCase().startsWith(e.key.toLowerCase());
+      const order = [...list.slice(now + 1), ...list.slice(0, now + 1)];
+      order.find(starts)?.focus();
+    } else return;
+    e.preventDefault();
+    e.stopPropagation();
+  };
+  const child = sub && items[sub.index];
   return createPortal(
-    <div className="menu acrylic" role="menu" ref={ref} tabIndex={-1} style={{ left: at.x, top: at.y }}>
-      {items.map((m, i) =>
-        m === "separator" ? (
-          <hr key={i} />
-        ) : (
-          <button
-            key={i}
-            type="button"
-            role="menuitem"
-            className={cx(m.danger && "danger")}
-            disabled={m.disabled}
-            onClick={() => {
-              onClose();
-              m.run();
-            }}
-          >
-            {m.icon ? <Icon name={m.icon} size={14} /> : <span className="icon-gap" />}
-            <span>{m.label}</span>
-            {m.shortcut && <kbd>{m.shortcut}</kbd>}
-          </button>
-        ),
+    <>
+      <div className="menu acrylic" role="menu" ref={ref} tabIndex={-1} style={{ left: at.x, top: at.y }} onKeyDown={onKeyDown}>
+        {items.map((m, i) =>
+          m === "separator" ? (
+            <hr key={i} />
+          ) : (
+            <button
+              key={i}
+              type="button"
+              role={m.checked === undefined ? "menuitem" : "menuitemcheckbox"}
+              aria-checked={m.checked}
+              aria-haspopup={m.items ? "menu" : undefined}
+              aria-expanded={m.items ? sub?.index === i : undefined}
+              data-index={i}
+              className={cx(m.danger && "danger", sub?.index === i && "open")}
+              disabled={m.disabled}
+              onPointerEnter={(e) => {
+                if (e.pointerType !== "mouse") return;
+                e.currentTarget.focus({ preventScroll: true });
+                if (m.items) openSub(i, e.currentTarget);
+                else setSub(null);
+              }}
+              onClick={(e) => {
+                if (m.items) return openSub(i, e.currentTarget);
+                onClose(true);
+                m.run?.();
+              }}
+            >
+              {m.checked ? <Icon name="check" size={14} /> : m.icon ? <Icon name={m.icon} size={14} /> : <span className="icon-gap" />}
+              <span>{m.label}</span>
+              {m.detail && <small>{m.detail}</small>}
+              {m.shortcut && <kbd>{m.shortcut}</kbd>}
+              {m.items && <Icon name="right" size={12} />}
+            </button>
+          ),
+        )}
+      </div>
+      {child && child !== "separator" && child.items && (
+        <Menu
+          key={sub.index}
+          x={sub.x}
+          y={sub.y}
+          nested={sub.left}
+          items={child.items}
+          onClose={(done) => {
+            setSub(null);
+            if (done) onClose(true);
+            else ref.current?.querySelector<HTMLButtonElement>(`[data-index="${sub.index}"]`)?.focus();
+          }}
+          onSide={onSide}
+        />
       )}
-    </div>,
+    </>,
     document.body,
   );
 }
 
-export function Modal({ title, children, actions, onClose }: { title: string; children: ReactNode; actions: ReactNode; onClose: () => void }) {
+export function Modal({ title, children, actions, onClose, wide }: { title: string; children: ReactNode; actions: ReactNode; onClose: () => void; wide?: boolean }) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     ref.current?.showModal();
   }, []);
   return (
-    <dialog ref={ref} className="modal" onCancel={onClose} onClick={(e) => e.target === ref.current && onClose()}>
+    <dialog ref={ref} className={cx("modal", wide && "wide")} onCancel={onClose} onClick={(e) => e.target === ref.current && onClose()}>
       <div className="modal-content">
-        <h2>{title}</h2>
+        <h2>{title.replace(/…$/, "")}</h2>
         <div className="modal-body">{children}</div>
         <footer>{actions}</footer>
       </div>

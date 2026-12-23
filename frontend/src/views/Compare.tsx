@@ -207,24 +207,31 @@ function DiffCard({ title, diff }: { title: string; diff: DiffEntry[] }) {
       {diff.length === 0 ? (
         <p className="note padded">{t("compare.identical")}</p>
       ) : (
-        <ul className="diff">
-          {diff.map((d, i) => (
-            <li key={i} className={d.change}>
-              <Icon name={DIFF_ICON[d.change]} size={13} />
-              <span className="diff-kind">{t(`diff.${d.change}`)}</span>
-              <strong>{d.name}</strong>
-              {d.field && <code>{d.field}</code>}
-              {(d.before !== undefined || d.after !== undefined) && (
-                <span className="diff-values">
-                  <del>{d.before ?? "–"}</del>
-                  <Icon name="right" size={11} />
-                  <ins>{d.after ?? "–"}</ins>
-                </span>
-              )}
-            </li>
-          ))}
-        </ul>
+        <DiffList diff={diff} />
       )}
     </section>
+  );
+}
+
+export function DiffList({ diff }: { diff: DiffEntry[] }) {
+  const t = useT();
+  return (
+    <ul className="diff">
+      {diff.map((d, i) => (
+        <li key={i} className={d.change}>
+          <Icon name={DIFF_ICON[d.change]} size={13} />
+          <span className="diff-kind">{t(`diff.${d.change}`)}</span>
+          <strong>{d.name}</strong>
+          {d.field && <code>{d.field}</code>}
+          {(d.before !== undefined || d.after !== undefined) && (
+            <span className="diff-values">
+              <del>{d.before ?? "–"}</del>
+              <Icon name="right" size={11} />
+              <ins>{d.after ?? "–"}</ins>
+            </span>
+          )}
+        </li>
+      ))}
+    </ul>
   );
 }

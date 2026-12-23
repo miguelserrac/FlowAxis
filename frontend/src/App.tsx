@@ -1,16 +1,20 @@
 import { useEffect, useLayoutEffect, useState } from "react";
 import { useT } from "./lib/i18n";
-import { dismissToast, liveControl, openProject, redo, resolveLocked, saveProject, setPreferences, store, undo, useApp, useScenario } from "./lib/store";
-import { hud } from "./lib/live";
+import { commandFor, execute } from "./lib/commands";
+import { dismissToast, setPreferences, store, useApp } from "./lib/store";
 import { ActivityBar } from "./panels/ActivityBar";
 import { CommandBar } from "./panels/CommandBar";
 import { Inspector } from "./panels/Inspector";
 import { LeftPanel } from "./panels/LeftPanel";
+import { MenuBar } from "./panels/MenuBar";
 import { StatusBar } from "./panels/StatusBar";
 import { Studio } from "./studio/Studio";
-import { Button, cx, isTyping, Modal, Resizer } from "./ui/controls";
+import { cx, isTyping, Resizer } from "./ui/controls";
+import { Dialogs } from "./ui/Dialogs";
+import { Finder } from "./ui/Finder";
 import { Icon, Logo } from "./ui/icons";
 import { Compare } from "./views/Compare";
+import { Home } from "./views/Home";
 import { MonteCarlo } from "./views/MonteCarlo";
 import { Optimize } from "./views/Optimize";
 import { Resources } from "./views/Resources";
@@ -47,24 +51,44 @@ export function App() {
 }
 
 function Workbench() {
+  const t = useT();
   const view = useApp((s) => s.view);
+  const home = useApp((s) => s.home !== null || s.project === null);
+  const finder = useApp((s) => s.finder);
+  const dropping = useApp((s) => s.dropping);
   return (
-    <div className="workbench">
-      <CommandBar />
-      <div className="body">
-        <ActivityBar />
-        <Dock side="left" />
-        <main>
-          {view === "studio" && <Studio />}
-          {view === "monte_carlo" && <MonteCarlo />}
-          {view === "compare" && <Compare />}
-          {view === "optimize" && <Optimize />}
-          {view === "resources" && <Resources />}
-          {view === "settings" && <SettingsView />}
-        </main>
-        {view === "studio" && <Dock side="right" />}
-      </div>
-      <StatusBar />
+    <div className={cx("workbench", home && "at-home")}>
+      <MenuBar />
+      {home ? (
+        <Home />
+      ) : (
+        <>
+          <CommandBar />
+          <div className="body">
+            <ActivityBar />
+            <Dock side="left" />
+            <main>
+              {view === "studio" && <Studio />}
+              {view === "monte_carlo" && <MonteCarlo />}
+              {view === "compare" && <Compare />}
+              {view === "optimize" && <Optimize />}
+              {view === "resources" && <Resources />}
+              {view === "settings" && <SettingsView />}
+            </main>
+            {view === "studio" && <Dock side="right" />}
+          </div>
+          <StatusBar />
+        </>
+      )}
+      {finder && <Finder key={finder} mode={finder} />}
+      {dropping && (
+        <div className="drop-layer">
+          <span>
+            <Icon name="open" size={28} />
+            {t("home.drop")}
+          </span>
+        </div>
+      )}
       <Dialogs />
       <Toasts />
     </div>
@@ -108,22 +132,15 @@ function Dock({ side }: { side: "left" | "right" }) {
 function useShortcuts() {
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      const ctrl = e.ctrlKey || e.metaKey;
-      const k = e.key.toLowerCase();
-      // While typing, the text field has its own undo.
-      const travels = ctrl && !e.altKey && !isTyping(e.target) && !store.get().dialog;
-      if (ctrl && k === "s") void saveProject(e.shiftKey);
-      else if (ctrl && k === "o") openProject();
-      else if (travels && k === "z") void (e.shiftKey ? redo() : undo());
-      else if (travels && k === "y") void redo();
-      else if (k === "f5") liveControl(hud.get().playing ? "pause" : "play");
-      else if (k === "f10") liveControl("step");
-      else return;
+      if (e.defaultPrevented || document.querySelector("dialog[open], .menu")) return;
+      const id = commandFor(e, isTyping(e.target));
+      if (!id) return;
       e.preventDefault();
+      execute(id);
     };
     // The web view menu (reload, print...) makes no sense in the application.
     const menu = (e: MouseEvent) => {
-      if (!(e.target instanceof HTMLInputElement)) e.preventDefault();
+      if (!(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement)) e.preventDefault();
     };
     addEventListener("keydown", key);
     addEventListener("contextmenu", menu);
@@ -132,68 +149,6 @@ function useShortcuts() {
       removeEventListener("contextmenu", menu);
     };
   }, []);
-}
-
-function Dialogs() {
-  const t = useT();
-  const dialog = useApp((s) => s.dialog);
-  const scenario = useScenario();
-  if (!dialog) return null;
-  const close = () => store.set({ dialog: null });
-  if (dialog.type === "locked") {
-    return (
-      <Modal
-        title={t("dialog.locked_title", { name: scenario?.name ?? "" })}
-        onClose={close}
-        actions={
-          <>
-            <Button kind="ghost" onClick={close}>
-              {t("action.cancel")}
-            </Button>
-            <Button icon="unlock" onClick={() => void resolveLocked("unlock")}>
-              {t("scenario.unlock")}
-            </Button>
-            <Button icon="clone" kind="primary" onClick={() => void resolveLocked("clone")}>
-              {t("dialog.clone_edit")}
-            </Button>
-          </>
-        }
-      >
-        {t("dialog.locked_text")}
-      </Modal>
-    );
-  }
-  const proceed = () => {
-    close();
-    dialog.proceed();
-  };
-  return (
-    <Modal
-      title={t("dialog.discard_title")}
-      onClose={close}
-      actions={
-        <>
-          <Button kind="ghost" onClick={close}>
-            {t("action.cancel")}
-          </Button>
-          <Button kind="danger" onClick={proceed}>
-            {t("dialog.discard")}
-          </Button>
-          <Button
-            icon="save"
-            kind="primary"
-            onClick={async () => {
-              if (await saveProject()) proceed();
-            }}
-          >
-            {t("dialog.save_continue")}
-          </Button>
-        </>
-      }
-    >
-      {t("dialog.discard_text")}
-    </Modal>
-  );
 }
 
 function Toasts() {

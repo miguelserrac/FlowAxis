@@ -16,7 +16,7 @@
     "build": "tauri build",
     "build:web": "npm run build --prefix frontend",
     "typecheck": "npm run typecheck --prefix frontend",
-    "test": "cargo test --workspace",
+    "test": "npm run test --prefix frontend && cargo test --workspace",
     "tauri": "tauri"
   },
   "devDependencies": {

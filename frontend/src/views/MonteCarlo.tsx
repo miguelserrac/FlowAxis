@@ -5,7 +5,7 @@ import { useFormat, type Formatter } from "../lib/format";
 import { useT } from "../lib/i18n";
 import { runMonteCarlo, select, selectScenario, setView, useApp, useScenario, useSettings } from "../lib/store";
 import type { Band, Bottleneck, Estimate, KpiName, MonteCarloResult, RunWarning, Scenario } from "../lib/types";
-import { clonePlusOne } from "../studio/Studio";
+import { clonePlusOne } from "../studio/actions";
 import { Button, cx, Empty, Field, Segmented, Select } from "../ui/controls";
 import { Icon } from "../ui/icons";
 import { RunConfigBar } from "./RunConfigBar";

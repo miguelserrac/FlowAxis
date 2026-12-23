@@ -8,7 +8,7 @@ use crate::live::{LiveCommand, LiveModel, LivePlayer, LiveStatus};
 use flowaxis_core::edit::{apply_edits, fresh_id, set_capacity, EditOp, Touched};
 use flowaxis_core::layout::{auto_layout, needs_layout};
 use flowaxis_core::live::{LiveIndex, StateFrame};
-use flowaxis_core::templates::Lang;
+use flowaxis_core::templates::{build, Lang, Template};
 use flowaxis_core::study::{refresh_stale, slim_comparison, slim_optimization, Study};
 use flowaxis_core::validate::validate_structure;
 use flowaxis_core::*;
@@ -52,7 +52,14 @@ pub enum HubEvent {
 
 pub trait EventSink: Send + Sync + 'static {
     fn emit(&self, event: HubEvent);
+    /// Writes the document to the path it already has.
+    fn save(&self) -> Result<String, String> {
+        Err("this session cannot write files".into())
+    }
 }
+
+/// Answer to any request while there is nothing open.
+pub const NO_PROJECT: &str = "no project is open in FlowAxis";
 
 /// Sink used without a window.
 pub struct NullSink;
@@ -65,6 +72,10 @@ pub struct ProjectState {
     pub project: Project,
     pub path: Option<PathBuf>,
     pub revision: u64,
+    /// False on the start screen, when there is nothing to work on.
+    pub open: bool,
+    /// Distinguishes each opened document from the previous ones.
+    pub document: u64,
     history: History,
     /// Content identity when the document was last saved; `None` if never.
     saved: Option<u64>,
@@ -81,6 +92,8 @@ pub struct ProjectView {
     pub path: Option<String>,
     pub revision: u64,
     pub status: DocumentStatus,
+    pub open: bool,
+    pub document: u64,
 }
 
 /// Unsaved changes and what can be undone.
@@ -95,7 +108,7 @@ pub struct DocumentStatus {
 
 impl ProjectState {
     fn new(project: Project, path: Option<PathBuf>, revision: u64) -> Self {
-        Self { project, path, revision, history: History::default(), saved: Some(0), new_results: false, sandbox: None }
+        Self { project, path, revision, open: true, document: revision, history: History::default(), saved: Some(0), new_results: false, sandbox: None }
     }
     pub fn status(&self) -> DocumentStatus {
         DocumentStatus {
@@ -179,11 +192,12 @@ impl Hub {
         hub
     }
 
+    /// Access to the open project; an error when there is none.
     pub fn read(&self) -> Res<RwLockReadGuard<'_, ProjectState>> {
-        self.state.read().map_err(poisoned)
+        self.state.read().map_err(poisoned).and_then(|s| if s.open { Ok(s) } else { Err(NO_PROJECT.into()) })
     }
     fn write(&self) -> Res<RwLockWriteGuard<'_, ProjectState>> {
-        self.state.write().map_err(poisoned)
+        self.state.write().map_err(poisoned).and_then(|s| if s.open { Ok(s) } else { Err(NO_PROJECT.into()) })
     }
     pub fn emit(&self, e: HubEvent) {
         self.sink.emit(e);
@@ -206,8 +220,10 @@ impl Hub {
     // ----------------------------------------------------------------- project
 
     pub fn view(&self) -> Res<ProjectView> {
-        let s = self.read()?;
+        let s = self.state.read().map_err(poisoned)?;
         Ok(ProjectView {
+            open: s.open,
+            document: s.document,
             project: s.project.clone(),
             path: s.path.as_ref().map(|p| p.display().to_string()),
             revision: s.revision,
@@ -217,13 +233,68 @@ impl Hub {
 
     /// Replaces the open project.
     pub fn open(&self, project: Project, path: Option<PathBuf>) -> Res<ProjectView> {
+        self.cancel_job();
         {
-            let mut s = self.write()?;
+            let mut s = self.state.write().map_err(poisoned)?;
             let revision = s.revision + 1;
             *s = ProjectState::new(project, path, revision);
         }
         self.load_live(true);
         self.view()
+    }
+
+    /// Leaves nothing open. Unsaved changes are the responsibility of whoever
+    /// calls it.
+    pub fn close(&self) -> Res<()> {
+        self.cancel_job();
+        {
+            let mut s = self.state.write().map_err(poisoned)?;
+            let revision = s.revision + 1;
+            let empty = build(Template::Blank, Lang::En);
+            *s = ProjectState { open: false, ..ProjectState::new(empty, None, revision) };
+        }
+        self.live(LiveCommand::Unload);
+        Ok(())
+    }
+
+    /// Replaces the content of the document with another version of it.
+    pub fn restore(&self, version: Project) -> Res<()> {
+        self.change(Change::new(ChangeKind::Restore, Origin::Ui), |p| {
+            for s in &version.scenarios {
+                check_structure(s)?;
+            }
+            p.meta = ProjectMeta { created: p.meta.created, modified: p.meta.modified, ..version.meta };
+            let mut old = std::mem::take(&mut p.scenarios);
+            p.scenarios = version.scenarios;
+            for s in &mut p.scenarios {
+                // Results of an identical model are still valid.
+                s.last_result = old.iter_mut().find(|o| o.id == s.id).and_then(|o| o.last_result.take());
+            }
+            (p.settings, p.active_scenario) = (version.settings, version.active_scenario);
+            Ok(())
+        })
+    }
+
+    /// Sets the dates of the document before writing it to disk.
+    pub fn stamp(&self) -> Res<ProjectView> {
+        {
+            let mut s = self.write()?;
+            let now = now();
+            let meta = &mut s.project.meta;
+            meta.modified = now;
+            if meta.created == 0 {
+                meta.created = now;
+            }
+        }
+        self.view()
+    }
+
+    /// Writes the document to the path it already has, for remote clients.
+    pub fn save_in_place(&self) -> Res<String> {
+        if self.read()?.path.is_none() {
+            return Err("the project has never been saved: the user has to choose where from the application".into());
+        }
+        self.sink.save()
     }
 
     /// Records that a view of the document was written to disk.
