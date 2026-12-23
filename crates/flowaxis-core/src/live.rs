@@ -67,6 +67,8 @@ pub struct StateFrame {
     /// False during the warm-up period.
     pub warm: bool,
     pub unstable: bool,
+    /// Blocks that wait for each other and will never move again.
+    pub deadlock: Option<Vec<u32>>,
     pub nodes: Vec<NodeFrame>,
     /// `[edge, category, priority, step]`; `step` orders the segments of a path
     /// that crosses routers.
@@ -122,7 +124,7 @@ impl LiveSim {
         let t0 = Instant::now();
         loop {
             for _ in 0..512 {
-                if self.engine.unstable || !self.engine.step(target) {
+                if self.engine.stopped() || !self.engine.step(target) {
                     self.engine.run_until(target);
                     return true;
                 }
@@ -135,9 +137,9 @@ impl LiveSim {
     /// Advances as far as possible within the budget.
     pub fn advance_max(&mut self, budget: Duration) {
         let t0 = Instant::now();
-        while t0.elapsed() < budget && !self.engine.unstable {
+        while t0.elapsed() < budget && !self.engine.stopped() {
             for _ in 0..512 {
-                if !self.engine.step(f64::INFINITY) {
+                if self.engine.stopped() || !self.engine.step(f64::INFINITY) {
                     return;
                 }
             }
@@ -145,7 +147,9 @@ impl LiveSim {
     }
     /// Processes exactly one event.
     pub fn step_event(&mut self) {
-        self.engine.step(f64::INFINITY);
+        if !self.engine.stopped() {
+            self.engine.step(f64::INFINITY);
+        }
     }
 
     /// Edges between two physical nodes, looking through routers.
@@ -229,6 +233,7 @@ impl LiveSim {
             speed,
             warm: self.engine.warm,
             unstable: self.engine.unstable,
+            deadlock: self.engine.deadlock.as_ref().map(|d| d.nodes.clone()),
             nodes,
             moves,
             kpis: LiveKpis {

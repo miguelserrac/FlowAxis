@@ -32,11 +32,13 @@ export interface Snapshot {
   speed: number;
   warm: boolean;
   unstable: boolean;
+  /** Blocks that wait for each other and will never move again. */
+  deadlock: string[] | null;
   ready: boolean;
   kpis: LiveKpis | null;
   nodes: NodeFrame[];
 }
-const EMPTY: Snapshot = { time: 0, playing: false, speed: 5, warm: false, unstable: false, ready: false, kpis: null, nodes: [] };
+const EMPTY: Snapshot = { time: 0, playing: false, speed: 5, warm: false, unstable: false, deadlock: null, ready: false, kpis: null, nodes: [] };
 
 export const hud = createStore<Snapshot>(EMPTY);
 export const useHud = <T>(select: (s: Snapshot) => T): T => useStore(hud, select);
@@ -88,6 +90,7 @@ function publish() {
     speed: f.speed,
     warm: f.warm,
     unstable: f.unstable,
+    deadlock: f.deadlock && f.deadlock.map((i) => live.index?.nodes[i] ?? ""),
     ready: true,
     kpis: f.kpis,
     nodes: f.nodes,

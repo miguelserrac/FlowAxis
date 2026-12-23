@@ -92,8 +92,9 @@ Four templates are ready to run: **clinic** (triage by priority and doctors shar
 | **Routing** | Probabilistic, conditional on attributes, join the shortest queue, round robin and overflow. |
 | **Costs** | Fixed, idle and active cost per hour, holding, abandonment, SLA penalty and revenue per entity. |
 
-- **Reproducible.** Every node owns independent xoshiro256++ streams derived from the master seed, the replication and its identifier. The same seed gives the same result with any number of threads.
-- **Common random numbers.** Since streams belong to nodes and not to positions, two scenarios share the randomness of everything they have in common. Comparisons use paired Student-t intervals.
+- **Reproducible.** Everything random comes from xoshiro256++ streams derived from the master seed and the replication. The same seed gives the same result with any number of threads.
+- **Common random numbers.** Arrivals belong to each source and failures to each channel. Service, setup, patience and routing draws belong to the entity: they depend on the seed, the replication, its source, its arrival number, the block and the visit. The same entity therefore gets the same service time in two scenarios even if priorities, routes or capacities change the order of service. Comparisons use paired Student-t intervals.
+- **It says when not to trust a figure.** Circular waits (deadlocks) stop the replication and name the blocks involved; the traffic equations warn about overloaded stations before simulating; queues that keep growing and entities that never finished are reported next to the results.
 - **Bottleneck index.** Combines effective utilization ρ (40%), attributable share of waiting (25%), queue growth dLq/dt (20%) and upstream blocking (15%), with a discount when the origin is another node.
 - **Bounded memory.** Percentiles come from logarithmic histograms with about 1% relative error, so memory does not grow with the number of simulated entities.
 

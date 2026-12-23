@@ -2186,3 +2186,10 @@ progress::-webkit-progress-value {
     transition: none !important;
   }
 }
+.notices {
+  display: grid;
+  gap: 6px;
+}
+.notices .note {
+  max-width: 110ch;
+}

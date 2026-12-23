@@ -135,6 +135,8 @@ pub struct CNode {
     pub key: u64,
     pub capacity: Capacity,
     pub cost: CostConfig,
+    /// Belongs to a cycle: an entity may come back.
+    pub cyclic: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -159,6 +161,11 @@ pub struct CompiledModel {
     pub week_offset: f64,
     /// True when at least one sink has a lead-time target.
     pub has_sla: bool,
+    /// Destinations that share a state-dependent router with each node: what is
+    /// blocked by one of them may leave through another.
+    siblings: Vec<Vec<u32>>,
+    /// Waiting could become circular, so the engine has to watch for it.
+    pub deadlock_risk: bool,
 }
 
 struct Interner(Vec<String>);
@@ -277,7 +284,7 @@ impl CompiledModel {
                     CKind::Sink { sla: c.sla_target_sec.unwrap_or(f64::INFINITY), completes: c.counts_as_completed }
                 }
             };
-            nodes.push(CNode { kind, key: hash_id(&n.id), capacity, cost: n.cost.clone() });
+            nodes.push(CNode { kind, key: hash_id(&n.id), capacity, cost: n.cost.clone(), cyclic: false });
         }
 
         let edges: Vec<CEdge> = sc
@@ -326,6 +333,8 @@ impl CompiledModel {
             categories: cats.0,
             week_offset: calendar.offset_sec(),
             has_sla,
+            siblings: vec![Vec::new(); n],
+            deadlock_risk: false,
         };
 
         // Queues that can release entities into each node, looking through routers.
@@ -349,9 +358,43 @@ impl CompiledModel {
             m.feed_nodes.extend(f);
             m.feed_start[i + 1] = m.feed_nodes.len() as u32;
         }
+        for r in 0..n as u32 {
+            if matches!(m.nodes[r as usize].kind, CKind::Router { rule: RoutingRule::JoinShortestQueue | RoutingRule::Overflow, .. }) {
+                let group = m.reachable_targets(r);
+                for t in &group {
+                    let others = group.iter().filter(|o| *o != t).copied();
+                    let s = &mut m.siblings[*t as usize];
+                    s.extend(others);
+                    s.sort_unstable();
+                    s.dedup();
+                }
+            }
+        }
+        let flow: Vec<Vec<u32>> = (0..n as u32).map(|i| m.out(i).iter().map(|e| m.edges[*e as usize].to).collect()).collect();
+        for i in on_cycles(&flow) {
+            m.nodes[i as usize].cyclic = true;
+        }
+        m.deadlock_risk = !on_cycles(&m.waits()).is_empty();
         Ok(m)
     }
 
+    /// Who may have to wait for whom while holding a place: a queue that blocks
+    /// and a station hold their entities until the next node has room.
+    fn waits(&self) -> Vec<Vec<u32>> {
+        let bounded = |i: u32| match &self.nodes[i as usize].kind {
+            CKind::Queue(q) => q.blocking && q.capacity != NONE,
+            CKind::Server(_) => true,
+            _ => false,
+        };
+        (0..self.nodes.len() as u32)
+            .map(|i| if bounded(i) { self.reachable_targets(i).into_iter().filter(|t| *t != i && bounded(*t)).collect() } else { Vec::new() })
+            .collect()
+    }
+
+    #[inline]
+    pub fn siblings(&self, node: u32) -> &[u32] {
+        &self.siblings[node as usize]
+    }
     #[inline]
     pub fn out(&self, node: u32) -> &[u32] {
         &self.out_edges[self.out_start[node as usize] as usize..self.out_start[node as usize + 1] as usize]
@@ -377,4 +420,24 @@ impl CompiledModel {
         }
         res
     }
+}
+
+/// Nodes that belong to at least one directed cycle.
+pub fn on_cycles(adj: &[Vec<u32>]) -> Vec<u32> {
+    let n = adj.len();
+    let mut found = Vec::new();
+    let mut seen = vec![u32::MAX; n];
+    for start in 0..n as u32 {
+        let mut stack = adj[start as usize].clone();
+        while let Some(i) = stack.pop() {
+            if i == start {
+                found.push(start);
+                break;
+            }
+            if std::mem::replace(&mut seen[i as usize], start) != start {
+                stack.extend(&adj[i as usize]);
+            }
+        }
+    }
+    found
 }

@@ -282,7 +282,75 @@ pub fn validate(sc: &Scenario) -> Vec<Issue> {
         return r.0;
     }
     connectivity(sc, &mut r);
+    if !r.0.iter().any(|i| i.severity == Severity::Error) {
+        circular_waits(sc, &mut r);
+        overload(sc, &mut r);
+    }
     r.0
+}
+
+/// Stations and blocking queues that hold their entities until the next one has
+/// room can end up waiting for each other when they form a loop.
+fn circular_waits(sc: &Scenario, r: &mut Report) {
+    let bounded = |id: &str| {
+        matches!(sc.node(id).map(|n| &n.kind), Some(NodeKind::Server(_)))
+            || matches!(sc.node(id).map(|n| &n.kind), Some(NodeKind::Queue(c)) if c.capacity.is_some() && c.full_policy == FullPolicy::Blocking && c.reneging.is_none())
+    };
+    let at = |id: &str| sc.nodes.iter().position(|n| n.id == id).unwrap_or(0) as u32;
+    let adj: Vec<Vec<u32>> = sc
+        .nodes
+        .iter()
+        .map(|n| {
+            let mut to = Vec::new();
+            let mut seen = HashSet::new();
+            let mut stack: Vec<&str> = if bounded(&n.id) { vec![&n.id] } else { vec![] };
+            while let Some(i) = stack.pop() {
+                for e in sc.edges.iter().filter(|e| e.from == i) {
+                    if !seen.insert(e.to.as_str()) {
+                        continue;
+                    }
+                    if matches!(sc.node(&e.to).map(|n| &n.kind), Some(NodeKind::Router(_))) {
+                        stack.push(&e.to);
+                    } else if bounded(&e.to) && e.to != n.id {
+                        to.push(at(&e.to));
+                    }
+                }
+            }
+            to
+        })
+        .collect();
+    let loops = crate::compile::on_cycles(&adj);
+    if let Some(first) = loops.iter().map(|i| &sc.nodes[*i as usize]).find(|n| matches!(n.kind, NodeKind::Queue(_))).or(loops.first().map(|i| &sc.nodes[*i as usize])) {
+        let names: Vec<&str> = loops.iter().map(|i| sc.nodes[*i as usize].name.as_str()).collect();
+        r.push(
+            Severity::Warning,
+            false,
+            "deadlock_risk",
+            Some(first),
+            Some(&names.join(", ")),
+            format!("{}: loop of blocks that wait for each other ({}); they can block forever", first.name, names.join(", ")),
+        );
+    }
+}
+
+/// Stations and pools that receive more work than they can do on average.
+fn overload(sc: &Scenario, r: &mut Report) {
+    for t in crate::traffic::estimate_traffic(sc) {
+        let (Some(rho), Some(n)) = (t.rho, sc.node(&t.node_id)) else { continue };
+        // A schedule that never opens is reported on its own.
+        if !t.certain || !(0.9995..1e6).contains(&rho) {
+            continue;
+        }
+        let (code, what) = if t.lossy { ("overload_loss", "part of it will leave without service") } else { ("overload", "the queue will grow without limit") };
+        r.push(
+            Severity::Warning,
+            false,
+            code,
+            Some(n),
+            Some(&format!("ρ = {rho:.2}")),
+            format!("{}: receives {rho:.2} times the work it can do; {what}", n.name),
+        );
+    }
 }
 
 fn connectivity(sc: &Scenario, r: &mut Report) {

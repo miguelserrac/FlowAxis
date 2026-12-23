@@ -20,7 +20,9 @@ pub mod persist;
 pub mod rng;
 pub mod special;
 pub mod stats;
+pub mod study;
 pub mod templates;
+pub mod traffic;
 pub mod validate;
 
 pub use compare::{compare_scenarios, Comparison};

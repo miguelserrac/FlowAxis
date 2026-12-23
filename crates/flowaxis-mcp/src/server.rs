@@ -238,6 +238,8 @@ fn brief(r: &MonteCarloResult) -> Value {
         "nodes": nodes,
         "bottlenecks": r.bottlenecks,
         "unstable_replications": r.unstable_replications,
+        "deadlock": r.deadlock,
+        "warnings": r.warnings,
         "events": r.events,
         "elapsed_ms": r.elapsed_ms,
     })

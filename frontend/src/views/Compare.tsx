@@ -8,15 +8,15 @@ import { runCompare, useApp, useSettings } from "../lib/store";
 import type { Comparison, Delta, DiffEntry, KpiName } from "../lib/types";
 import { cx, Empty } from "../ui/controls";
 import { Icon } from "../ui/icons";
-import { kpiText } from "./MonteCarlo";
+import { kpiText, RunNotices } from "./MonteCarlo";
 import { RunConfigBar } from "./RunConfigBar";
 
-const SCORE: KpiName[] = ["throughput_per_hour", "wait_mean", "wait_p95", "lead_mean", "lead_p95", "sla_pct", "abandon_pct", "wip_mean", "efficiency_pct", "operating_cost_per_hour", "total_cost_per_hour", "net_per_hour"];
+const SCORE: KpiName[] = ["throughput_per_hour", "wait_mean", "wait_p95", "lead_mean", "lead_p95", "sla_pct", "abandon_pct", "wip_mean", "efficiency_pct", "operating_cost_per_hour", "total_cost_per_hour", "net_per_hour", "unfinished", "unfinished_age_mean"];
 
 export function Compare() {
   const t = useT();
   const project = useApp((s) => s.project);
-  const comparison = useApp((s) => s.comparison);
+  const study = useApp((s) => s.project?.studies.comparison);
   const settings = useSettings();
   const [picked, setPicked] = useState<string[] | null>(null);
   if (!project || !settings) return null;
@@ -26,7 +26,7 @@ export function Compare() {
   const chosen = new Set((picked ?? initial).filter((id): id is string => !!id && known.has(id)));
   const ids = project.scenarios.filter((s) => chosen.has(s.id)).map((s) => s.id);
   const toggle = (id: string) => setPicked(chosen.has(id) ? ids.filter((x) => x !== id) : [...ids, id]);
-  const current = comparison && comparison.items.every((i) => known.has(i.scenario_id)) ? comparison : null;
+  const current = study?.result;
   const same = current?.items.map((i) => i.scenario_id).join() === ids.join();
   return (
     <div className="view">
@@ -49,6 +49,7 @@ export function Compare() {
           </Empty>
         ) : (
           <>
+            {current && study.stale && <p className="note warn">{t("compare.stale")}</p>}
             {current && !same && <p className="note warn">{t("compare.outdated")}</p>}
             {current ? (
               <Results comparison={current} />
@@ -78,6 +79,9 @@ function Results({ comparison: c }: { comparison: Comparison }) {
   const step = Math.max(...c.items.map((i) => i.result.wait_histogram.bin_width)) * 2;
   return (
     <>
+      {c.items.map((i) => (
+        <RunNotices key={i.scenario_id} result={i.result} title={i.name} />
+      ))}
       <section className="card">
         <header>
           <div>

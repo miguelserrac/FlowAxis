@@ -127,10 +127,11 @@ pub fn build(template: Template, lang: Lang) -> Project {
     }
     Project {
         schema_version: SCHEMA_VERSION,
-        meta: ProjectMeta { name, description: text },
+        meta: ProjectMeta { name, description: text, ..Default::default() },
         settings: ProjectSettings { time_unit: unit, run, ..Default::default() },
         scenarios,
         active_scenario: "base".into(),
+        studies: Default::default(),
     }
 }
 

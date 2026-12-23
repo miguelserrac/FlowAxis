@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useState } from "react";
 import { useT } from "./lib/i18n";
-import { liveControl, deleteScenario, dismissToast, openProject, resolveLocked, saveProject, setPreferences, store, useApp, useScenario } from "./lib/store";
+import { dismissToast, liveControl, openProject, redo, resolveLocked, saveProject, setPreferences, store, undo, useApp, useScenario } from "./lib/store";
 import { hud } from "./lib/live";
 import { ActivityBar } from "./panels/ActivityBar";
 import { CommandBar } from "./panels/CommandBar";
@@ -8,7 +8,7 @@ import { Inspector } from "./panels/Inspector";
 import { LeftPanel } from "./panels/LeftPanel";
 import { StatusBar } from "./panels/StatusBar";
 import { Studio } from "./studio/Studio";
-import { Button, cx, Modal, Resizer } from "./ui/controls";
+import { Button, cx, isTyping, Modal, Resizer } from "./ui/controls";
 import { Icon, Logo } from "./ui/icons";
 import { Compare } from "./views/Compare";
 import { MonteCarlo } from "./views/MonteCarlo";
@@ -110,8 +110,12 @@ function useShortcuts() {
     const key = (e: KeyboardEvent) => {
       const ctrl = e.ctrlKey || e.metaKey;
       const k = e.key.toLowerCase();
+      // While typing, the text field has its own undo.
+      const travels = ctrl && !e.altKey && !isTyping(e.target) && !store.get().dialog;
       if (ctrl && k === "s") void saveProject(e.shiftKey);
       else if (ctrl && k === "o") openProject();
+      else if (travels && k === "z") void (e.shiftKey ? redo() : undo());
+      else if (travels && k === "y") void redo();
       else if (k === "f5") liveControl(hud.get().playing ? "pause" : "play");
       else if (k === "f10") liveControl("step");
       else return;
@@ -134,7 +138,6 @@ function Dialogs() {
   const t = useT();
   const dialog = useApp((s) => s.dialog);
   const scenario = useScenario();
-  const scenarios = useApp((s) => s.project?.scenarios);
   if (!dialog) return null;
   const close = () => store.set({ dialog: null });
   if (dialog.type === "locked") {
@@ -160,63 +163,35 @@ function Dialogs() {
       </Modal>
     );
   }
-  if (dialog.type === "discard") {
-    const proceed = () => {
-      close();
-      dialog.proceed();
-    };
-    return (
-      <Modal
-        title={t("dialog.discard_title")}
-        onClose={close}
-        actions={
-          <>
-            <Button kind="ghost" onClick={close}>
-              {t("action.cancel")}
-            </Button>
-            <Button kind="danger" onClick={proceed}>
-              {t("dialog.discard")}
-            </Button>
-            <Button
-              icon="save"
-              kind="primary"
-              onClick={async () => {
-                if (await saveProject()) proceed();
-              }}
-            >
-              {t("dialog.save_continue")}
-            </Button>
-          </>
-        }
-      >
-        {t("dialog.discard_text")}
-      </Modal>
-    );
-  }
-  const name = scenarios?.find((s) => s.id === dialog.id)?.name ?? "";
+  const proceed = () => {
+    close();
+    dialog.proceed();
+  };
   return (
     <Modal
-      title={t("dialog.delete_title", { name })}
+      title={t("dialog.discard_title")}
       onClose={close}
       actions={
         <>
           <Button kind="ghost" onClick={close}>
             {t("action.cancel")}
           </Button>
+          <Button kind="danger" onClick={proceed}>
+            {t("dialog.discard")}
+          </Button>
           <Button
-            icon="trash"
-            kind="danger"
-            onClick={() => {
-              close();
-              void deleteScenario(dialog.id);
+            icon="save"
+            kind="primary"
+            onClick={async () => {
+              if (await saveProject()) proceed();
             }}
           >
-            {t("action.delete")}
+            {t("dialog.save_continue")}
           </Button>
         </>
       }
     >
-      {t("dialog.delete_text")}
+      {t("dialog.discard_text")}
     </Modal>
   );
 }

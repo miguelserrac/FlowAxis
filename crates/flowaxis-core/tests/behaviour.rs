@@ -496,7 +496,7 @@ fn documents_round_trip() {
     // Summaries only: the document stays small.
     assert!(text.len() < 400_000, "{}", text.len());
     assert!(persist::from_json("{}").is_err());
-    assert!(persist::from_json(&text.replacen("\"schema_version\": 1", "\"schema_version\": 9", 1)).unwrap_err().contains("format 9"));
+    assert!(persist::from_json(&text.replacen("\"schema_version\": 2", "\"schema_version\": 9", 1)).unwrap_err().contains("format 9"));
 }
 
 #[test]

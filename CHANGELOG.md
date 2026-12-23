@@ -5,6 +5,25 @@ All notable changes to FlowAxis are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - Unreleased
+
+> **Numeric results change with respect to 0.1.0.** Random values now belong to each entity instead of to each station, so the same seed gives different figures (with the same statistical meaning). Results stored by 0.1.0 are shown as out of date until they are run again.
+
+### Fixed
+- **Deadlocks were silent.** Blocks that wait for each other in a circle (for example, rework through a small blocking queue) froze the replication while the indicators still looked healthy. They are now detected exactly, the replication stops, and the instant and the blocks involved are shown in Studio, Monte Carlo, Compare, Optimize and MCP. Loops that could lock are announced before simulating.
+- **Overload was silent.** A warning based on the traffic equations appears before simulating, and another one after the run when a queue keeps growing.
+- **Waiting times hid whoever had not finished.** The number of entities still inside and their mean and maximum age are reported, with a warning when they matter.
+- **Incomplete common random numbers.** Service, setup, patience and routing draws now depend on the entity and not on the order in which services start.
+- Undo and redo work in every view and cover the model, the schedules, the project settings and the scenarios. Deleting a scenario can be undone.
+- Comparisons and optimisations are stored in the project and marked as out of date when the model or the calendar changes. Changing the calendar now also marks Monte Carlo results.
+- A queue with several outputs could leave a free station idle; it now feeds the first free one.
+- An entity held by a shortest-queue or overflow router kept waiting for one exit when another one became free.
+- An entity that repeats at its own station could block it forever.
+- The utilisation of a shared pool could exceed 100% when units were still in use after the end of a shift.
+- Failures of a station no longer change when a channel is added.
+- Numbers could change in the last decimal place each time a project was saved and opened.
+- Zero-length loops that never advance the clock stop the replication instead of hanging it.
+
 ## [0.1.0] - 2026-12-22
 
 First public release.

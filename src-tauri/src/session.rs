@@ -27,16 +27,17 @@ pub fn load(store: &Store) -> (Project, SessionInfo) {
 
 /// Applies the restored file name and unsaved state to a new hub.
 pub fn restore(hub: &Hub, info: &SessionInfo) {
-    if let Some(p) = &info.path {
-        let saved = hub.view().map(|v| v.revision).unwrap_or(1);
-        // Revision zero never matches, which keeps the document marked as modified.
-        let _ = hub.mark_saved(if info.dirty { 0 } else { saved }, PathBuf::from(p));
-    }
+    let path = info.path.as_ref().map(PathBuf::from);
+    let _ = match path {
+        Some(p) if !info.dirty => hub.view().and_then(|v| hub.mark_saved(v.revision, p)),
+        path if info.dirty => hub.mark_unsaved(path),
+        _ => Ok(()),
+    };
 }
 
 pub fn save(hub: &Hub, store: &Store) -> Result<u64, String> {
     let v = hub.view()?;
     write_atomic(&store.session_file(), &persist::to_json(&v.project)?)?;
-    store.set_session(&SessionInfo { path: v.path, dirty: v.dirty })?;
+    store.set_session(&SessionInfo { path: v.path, dirty: v.status.dirty })?;
     Ok(v.revision)
 }

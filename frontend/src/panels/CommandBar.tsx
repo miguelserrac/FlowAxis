@@ -12,7 +12,7 @@ export function CommandBar() {
   const t = useT();
   const project = useApp((s) => s.project);
   const path = useApp((s) => s.path);
-  const dirty = useApp((s) => s.dirty);
+  const dirty = useApp((s) => s.status.dirty);
   const scenario = useScenario();
   const file = path?.split(/[\\/]/).pop() ?? project?.meta.name ?? "";
   return (
@@ -110,7 +110,7 @@ function McpPill() {
   const t = useT();
   const mcp = useApp((s) => s.mcp);
   const pulse = useApp((s) => s.mcpPulse);
-  const undo = useApp((s) => s.mcpUndo);
+  const undo = useApp((s) => s.status.mcp_undo);
   const [active, setActive] = useState(false);
   useEffect(() => {
     if (!pulse) return;

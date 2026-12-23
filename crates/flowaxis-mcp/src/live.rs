@@ -178,7 +178,7 @@ impl Worker {
         let mut status = LiveStatus { playing: self.playing, speed: self.speed, time_sec: 0.0, ready: false };
         if let Some(s) = &mut self.sim {
             let f = s.frame(self.playing, self.speed);
-            if f.unstable {
+            if f.unstable || f.deadlock.is_some() {
                 self.playing = false;
             }
             (status.time_sec, status.ready) = (f.time, true);

@@ -5,8 +5,8 @@ import type * as T from "./types";
 export const ipc = {
   state: () => invoke<T.AppState>("get_state"),
   project: () => invoke<T.ProjectView>("get_project"),
-  updateScenario: (id: string, g: T.Graph) =>
-    invoke<number>("update_scenario", { id, nodes: g.nodes, edges: g.edges, schedules: g.schedules }),
+  updateScenario: (id: string, g: T.Graph, merge?: string) =>
+    invoke<T.DocumentStatus>("update_scenario", { id, nodes: g.nodes, edges: g.edges, schedules: g.schedules, merge }),
   selectScenario: (id: string) => invoke<void>("select_scenario", { id }),
   cloneScenario: (id: string, name?: string) => invoke<string>("clone_scenario", { id, name }),
   cloneWithCapacity: (id: string, values: [string, number][], name: string, optimizer: boolean) =>
@@ -15,6 +15,8 @@ export const ipc = {
   setScenarioInfo: (id: string, info: { name?: string; locked?: boolean }) =>
     invoke<void>("set_scenario_info", { id, ...info }),
   updateSettings: (meta: T.Meta, settings: T.Settings) => invoke<void>("update_settings", { meta, settings }),
+  undo: () => invoke<T.ChangeKind | null>("undo"),
+  redo: () => invoke<T.ChangeKind | null>("redo"),
   undoMcp: () => invoke<string>("undo_mcp"),
   validate: (id: string) => invoke<T.Issue[]>("validate_scenario", { id }),
   diff: (a: string, b: string) => invoke<T.DiffEntry[]>("diff", { a, b }),

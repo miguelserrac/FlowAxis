@@ -3,19 +3,19 @@
 //! The interface and the protocol server call the same methods; every mutation
 //! is validated, increments the revision and is announced through the sink.
 
+use crate::history::{ChangeKind, History};
 use crate::live::{LiveCommand, LiveModel, LivePlayer, LiveStatus};
 use flowaxis_core::edit::{apply_edits, fresh_id, set_capacity, EditOp, Touched};
 use flowaxis_core::layout::{auto_layout, needs_layout};
 use flowaxis_core::live::{LiveIndex, StateFrame};
 use flowaxis_core::templates::Lang;
+use flowaxis_core::study::{refresh_stale, slim_comparison, slim_optimization, Study};
 use flowaxis_core::validate::validate_structure;
 use flowaxis_core::*;
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
-
-const MAX_UNDO: usize = 30;
 
 /// Who requested a change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -37,12 +37,12 @@ pub enum JobKind {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum HubEvent {
-    ProjectChanged { revision: u64, origin: Origin, scenario_id: String, touched: Touched, mcp_undo: usize },
+    ProjectChanged { revision: u64, origin: Origin, scenario_id: String, touched: Touched, status: DocumentStatus },
     JobProgress { kind: JobKind, origin: Origin, progress: f64 },
     JobDone { kind: JobKind, origin: Origin, error: Option<String> },
     MonteCarlo { origin: Origin, scenario_id: String },
-    Comparison { origin: Origin, result: Box<Comparison> },
-    Optimization { origin: Origin, result: Box<OptimizeResult> },
+    Comparison { origin: Origin, result: Box<Study<Comparison>> },
+    Optimization { origin: Origin, result: Box<Study<OptimizeResult>> },
     LiveIndex(LiveIndex),
     LiveFrame(Box<StateFrame>),
     LiveUnavailable { reason: String },
@@ -61,20 +61,15 @@ impl EventSink for NullSink {
     fn emit(&self, _: HubEvent) {}
 }
 
-#[derive(Clone)]
-struct UndoEntry {
-    scenario_id: String,
-    /// Content before the change; `None` when the change created the scenario.
-    before: Option<Scenario>,
-    previous_active: String,
-}
-
 pub struct ProjectState {
     pub project: Project,
     pub path: Option<PathBuf>,
     pub revision: u64,
-    saved_revision: u64,
-    undo: Vec<UndoEntry>,
+    history: History,
+    /// Content identity when the document was last saved; `None` if never.
+    saved: Option<u64>,
+    /// Results were added after saving.
+    new_results: bool,
     /// Locked scenario and the variant that receives remote edits aimed at it.
     sandbox: Option<(String, String)>,
 }
@@ -85,8 +80,31 @@ pub struct ProjectView {
     pub project: Project,
     pub path: Option<String>,
     pub revision: u64,
+    pub status: DocumentStatus,
+}
+
+/// Unsaved changes and what can be undone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct DocumentStatus {
     pub dirty: bool,
+    pub undo: Option<ChangeKind>,
+    pub redo: Option<ChangeKind>,
+    /// Remote changes that can be reverted on their own.
     pub mcp_undo: usize,
+}
+
+impl ProjectState {
+    fn new(project: Project, path: Option<PathBuf>, revision: u64) -> Self {
+        Self { project, path, revision, history: History::default(), saved: Some(0), new_results: false, sandbox: None }
+    }
+    pub fn status(&self) -> DocumentStatus {
+        DocumentStatus {
+            dirty: self.new_results || self.saved != Some(self.history.content()),
+            undo: self.history.undo_kind(),
+            redo: self.history.redo_kind(),
+            mcp_undo: self.history.remote_count(),
+        }
+    }
 }
 
 /// Outcome of an edit requested by a protocol client.
@@ -108,8 +126,6 @@ pub struct Hub {
     job: Mutex<Option<Arc<Control>>>,
     lang: RwLock<Lang>,
     max_threads: RwLock<u32>,
-    /// Latest comparison and optimisation, for late readers.
-    latest: Mutex<(Option<Comparison>, Option<OptimizeResult>)>,
 }
 
 type Res<T> = Result<T, String>;
@@ -152,13 +168,12 @@ impl Drop for JobGuard<'_> {
 impl Hub {
     pub fn new(project: Project, sink: Arc<dyn EventSink>) -> Arc<Self> {
         let hub = Arc::new(Self {
-            state: RwLock::new(ProjectState { project, path: None, revision: 1, saved_revision: 1, undo: vec![], sandbox: None }),
+            state: RwLock::new(ProjectState::new(project, None, 1)),
             live: LivePlayer::spawn(sink.clone()),
             sink,
             job: Mutex::new(None),
             lang: RwLock::new(Lang::Es),
             max_threads: RwLock::new(0),
-            latest: Mutex::new((None, None)),
         });
         hub.load_live(true);
         hub
@@ -196,8 +211,7 @@ impl Hub {
             project: s.project.clone(),
             path: s.path.as_ref().map(|p| p.display().to_string()),
             revision: s.revision,
-            dirty: s.revision != s.saved_revision,
-            mcp_undo: s.undo.len(),
+            status: s.status(),
         })
     }
 
@@ -206,50 +220,102 @@ impl Hub {
         {
             let mut s = self.write()?;
             let revision = s.revision + 1;
-            *s = ProjectState { project, path, revision, saved_revision: revision, undo: vec![], sandbox: None };
+            *s = ProjectState::new(project, path, revision);
         }
         self.load_live(true);
         self.view()
     }
 
-    /// Records that a revision was written to disk.
+    /// Records that a view of the document was written to disk.
     pub fn mark_saved(&self, revision: u64, path: PathBuf) -> Res<()> {
         let mut s = self.write()?;
-        s.saved_revision = revision;
         s.path = Some(path);
+        // Changes made while writing are still unsaved.
+        if s.revision == revision {
+            s.saved = Some(s.history.content());
+            s.new_results = false;
+        } else {
+            s.saved = None;
+        }
+        Ok(())
+    }
+    /// Recovers a document whose changes had not been saved.
+    pub fn mark_unsaved(&self, path: Option<PathBuf>) -> Res<()> {
+        let mut s = self.write()?;
+        (s.path, s.saved) = (path, None);
         Ok(())
     }
 
+    /// Applies a change to a copy of the project. If it is accepted, stores it
+    /// together with its undo step and announces it.
+    fn change<T>(&self, c: Change, f: impl FnOnce(&mut Project) -> Res<T>) -> Res<T> {
+        self.change_touching(c, |p| f(p).map(|x| (x, Touched::default())))
+    }
+    /// Same, with the elements that the interface has to highlight.
+    fn change_touching<T>(&self, c: Change, f: impl FnOnce(&mut Project) -> Res<(T, Touched)>) -> Res<T> {
+        let ((out, touched), live) = {
+            let mut s = self.write()?;
+            let mut next = s.project.clone();
+            let out = f(&mut next)?;
+            refresh_stale(&mut next);
+            let live = live_effect(&s.project, &next);
+            let before = std::mem::replace(&mut s.project, next);
+            let state = &mut *s;
+            state.history.record(&before, &state.project, c.kind, c.origin, c.merge);
+            s.revision += 1;
+            (out, live)
+        };
+        self.announce(c.origin, touched, live);
+        Ok(out)
+    }
+
     /// Announces a finished mutation and refreshes the live view if needed.
-    fn changed(&self, origin: Origin, scenario_id: &str, touched: Touched, live: Option<bool>) {
-        let (revision, mcp_undo) = self.read().map(|s| (s.revision, s.undo.len())).unwrap_or_default();
-        self.emit(HubEvent::ProjectChanged { revision, origin, scenario_id: scenario_id.into(), touched, mcp_undo });
+    fn announce(&self, origin: Origin, touched: Touched, live: Option<bool>) {
+        let Ok((revision, scenario_id, status)) = self.read().map(|s| (s.revision, s.project.active_scenario.clone(), s.status())) else {
+            return;
+        };
+        self.emit(HubEvent::ProjectChanged { revision, origin, scenario_id, touched, status });
         if let Some(restart) = live {
             self.load_live(restart);
         }
     }
 
+    fn travel(&self, go: fn(&mut History, &mut Project) -> Option<ChangeKind>) -> Res<Option<ChangeKind>> {
+        let (done, live) = {
+            let mut s = self.write()?;
+            let before = s.project.clone();
+            let state = &mut *s;
+            let done = go(&mut state.history, &mut state.project);
+            refresh_stale(&mut state.project);
+            s.revision += u64::from(done.is_some());
+            (done, live_effect(&before, &s.project))
+        };
+        if done.is_some() {
+            self.announce(Origin::Ui, Touched::default(), live);
+        }
+        Ok(done)
+    }
+    /// Undoes the latest change, whoever made it.
+    pub fn undo(&self) -> Res<Option<ChangeKind>> {
+        self.travel(History::undo)
+    }
+    pub fn redo(&self) -> Res<Option<ChangeKind>> {
+        self.travel(History::redo)
+    }
+
     pub fn update_meta(&self, meta: ProjectMeta, settings: ProjectSettings) -> Res<()> {
         monte_carlo::check_config(&settings.run)?;
-        let relevant = {
-            let mut s = self.write()?;
-            let old = &s.project.settings;
-            let relevant = old.calendar != settings.calendar
-                || old.time_unit != settings.time_unit
-                || old.run.seed != settings.run.seed
-                || old.run.warmup_sec != settings.run.warmup_sec;
-            s.project.meta = meta;
-            s.project.settings = settings;
-            s.revision += 1;
-            relevant
-        };
-        let id = self.read()?.project.active_scenario.clone();
-        self.changed(Origin::Ui, &id, Touched::default(), relevant.then_some(true));
-        Ok(())
+        self.change(Change::new(ChangeKind::Settings, Origin::Ui).merged("settings"), |p| {
+            // The dates belong to the file, not to whoever edits the form.
+            p.meta = ProjectMeta { created: p.meta.created, modified: p.meta.modified, ..meta };
+            p.settings = settings;
+            Ok(())
+        })
     }
 
     // --------------------------------------------------------------- scenarios
 
+    /// Shows another scenario. It is navigation, not a change to undo.
     pub fn select_scenario(&self, id: &str, origin: Origin) -> Res<()> {
         let was = {
             let mut s = self.write()?;
@@ -257,37 +323,21 @@ impl Hub {
             s.revision += 1;
             std::mem::replace(&mut s.project.active_scenario, id.into())
         };
-        self.changed(origin, id, Touched::default(), (was != id).then_some(true));
+        self.announce(origin, Touched::default(), (was != id).then_some(true));
         Ok(())
     }
 
     /// Copies a scenario into a new unlocked variant and activates it.
     pub fn clone_scenario(&self, id: &str, name: Option<String>, origin: Origin) -> Res<String> {
         let es = self.lang.read().map(|l| *l == Lang::Es).unwrap_or(true);
-        let new = {
-            let mut s = self.write()?;
-            let mut c = find(&s.project, id)?.clone();
-            c.id = new_scenario_id(&s.project);
+        self.change(Change::new(ChangeKind::CreateScenario, origin), |p| {
+            let mut c = find(p, id)?.clone();
             let default = if es { format!("{} (copia)", c.name) } else { format!("{} (copy)", c.name) };
-            let wanted = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or(default);
-            c.name = unique_name(&s.project, &wanted);
+            c.name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or(default);
             c.locked = false;
             c.origin = if origin == Origin::Mcp { ScenarioOrigin::Mcp } else { ScenarioOrigin::User };
-            self.insert(&mut s, c, origin)
-        };
-        self.changed(origin, &new, Touched::default(), Some(true));
-        Ok(new)
-    }
-
-    fn insert(&self, s: &mut ProjectState, c: Scenario, origin: Origin) -> String {
-        let id = c.id.clone();
-        s.project.scenarios.push(c);
-        let previous_active = std::mem::replace(&mut s.project.active_scenario, id.clone());
-        if origin == Origin::Mcp {
-            push_undo(s, UndoEntry { scenario_id: id.clone(), before: None, previous_active });
-        }
-        s.revision += 1;
-        id
+            Ok(insert(p, c))
+        })
     }
 
     /// Adds a complete scenario. Missing coordinates are computed.
@@ -298,94 +348,64 @@ impl Hub {
                 sc.edges[i].id = fresh_id(&sc, "e");
             }
         }
-        let issues = validate_structure(&sc);
-        if !issues.is_empty() {
-            return Err(issues.into_iter().map(|i| i.message).collect::<Vec<_>>().join("; "));
-        }
+        check_structure(&sc)?;
         if needs_layout(&sc) {
             auto_layout(&mut sc);
         }
         sc.last_result = None;
-        sc.result_stale = false;
-        let id = {
-            let mut s = self.write()?;
-            sc.id = new_scenario_id(&s.project);
-            sc.name = unique_name(&s.project, sc.name.trim());
-            self.insert(&mut s, sc, origin)
-        };
-        self.changed(origin, &id, Touched::default(), Some(true));
-        Ok(id)
+        self.change(Change::new(ChangeKind::CreateScenario, origin), |p| Ok(insert(p, sc)))
     }
 
-    pub fn delete_scenario(&self, id: &str) -> Res<()> {
-        let active = {
-            let mut s = self.write()?;
-            if find(&s.project, id)?.locked {
+    pub fn delete_scenario(&self, id: &str, origin: Origin) -> Res<()> {
+        self.change(Change::new(ChangeKind::DeleteScenario, origin), |p| {
+            if find(p, id)?.locked {
                 return Err("the scenario is locked".into());
             }
-            if s.project.scenarios.len() == 1 {
+            if p.scenarios.len() == 1 {
                 return Err("a project needs at least one scenario".into());
             }
-            s.project.scenarios.retain(|x| x.id != id);
-            s.undo.retain(|u| u.scenario_id != id);
-            if s.project.active_scenario == id {
-                s.project.active_scenario = s.project.scenarios[0].id.clone();
+            p.scenarios.retain(|x| x.id != id);
+            if p.active_scenario == id {
+                p.active_scenario = p.scenarios[0].id.clone();
             }
-            s.revision += 1;
-            s.project.active_scenario.clone()
-        };
-        self.changed(Origin::Ui, &active, Touched::default(), Some(true));
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn set_scenario_info(&self, id: &str, name: Option<String>, locked: Option<bool>) -> Res<()> {
-        {
-            let mut s = self.write()?;
+        self.change(Change::new(ChangeKind::ScenarioInfo, Origin::Ui), |p| {
             let name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
             if let Some(n) = &name {
-                if s.project.scenarios.iter().any(|x| x.id != id && &x.name == n) {
+                if p.scenarios.iter().any(|x| x.id != id && &x.name == n) {
                     return Err("another scenario already has that name".into());
                 }
             }
-            let sc = find_mut(&mut s.project, id)?;
+            let sc = find_mut(p, id)?;
             if let Some(n) = name {
                 sc.name = n;
             }
             if let Some(l) = locked {
                 sc.locked = l;
             }
-            s.revision += 1;
-        }
-        self.changed(Origin::Ui, id, Touched::default(), None);
-        Ok(())
+            Ok(())
+        })
     }
 
-    /// Stores the graph edited in the interface.
-    pub fn update_scenario(&self, id: &str, nodes: Vec<Node>, edges: Vec<Edge>, schedules: Vec<Schedule>) -> Res<u64> {
-        let (revision, live) = {
-            let mut s = self.write()?;
-            let active = s.project.active_scenario == id;
-            let sc = find_mut(&mut s.project, id)?;
+    /// Stores the graph edited in the interface. Consecutive edits with the
+    /// same `merge` are undone together.
+    pub fn update_scenario(&self, id: &str, nodes: Vec<Node>, edges: Vec<Edge>, schedules: Vec<Schedule>, merge: Option<String>) -> Res<DocumentStatus> {
+        let layout = merge.as_deref() == Some("layout");
+        let mut c = Change::new(if layout { ChangeKind::Layout } else { ChangeKind::Model }, Origin::Ui);
+        c.merge = merge;
+        self.change(c, |p| {
+            let sc = find_mut(p, id)?;
             if sc.locked {
                 return Err("the scenario is locked".into());
             }
-            let mut next = Scenario { nodes, edges, schedules, ..sc.clone() };
-            let issues = validate_structure(&next);
-            if !issues.is_empty() {
-                return Err(issues.into_iter().map(|i| i.message).collect::<Vec<_>>().join("; "));
-            }
-            let same = next.same_dynamics(sc);
-            next.result_stale |= !same && next.last_result.is_some();
-            *sc = next;
-            if !same {
-                // Undoing a remote change now would also discard this edit.
-                s.undo.retain(|u| u.scenario_id != id);
-            }
-            s.revision += 1;
-            (s.revision, active && !same)
-        };
-        self.changed(Origin::Ui, id, Touched::default(), live.then_some(false));
-        Ok(revision)
+            (sc.nodes, sc.edges, sc.schedules) = (nodes, edges, schedules);
+            check_structure(sc)
+        })?;
+        Ok(self.read()?.status())
     }
 
     /// Clones a scenario with different capacities, e.g. to test "+1 server".
@@ -414,76 +434,63 @@ impl Hub {
     pub fn remote_edit(&self, id: Option<&str>, ops: &[EditOp]) -> Res<EditOutcome> {
         let es = self.lang.read().map(|l| *l == Lang::Es).unwrap_or(true);
         let source = self.resolve(id)?;
-        let mut s = self.write()?;
-        let previous_active = s.project.active_scenario.clone();
-        let mut redirected = None;
-        let mut target = source.clone();
-        let mut base = find(&s.project, &source)?.clone();
-        let mut created = false;
-        if base.locked {
-            redirected = Some(source.clone());
-            let reusable = s
-                .sandbox
-                .as_ref()
-                .filter(|x| x.0 == source)
-                .and_then(|x| find(&s.project, &x.1).ok())
-                .filter(|x| !x.locked)
-                .cloned();
-            if let Some(r) = reusable {
-                base = r;
-            } else {
-                created = true;
-                base.id = new_scenario_id(&s.project);
-                base.name = unique_name(&s.project, if es { "Propuesta MCP" } else { "MCP proposal" });
-                base.locked = false;
-                base.origin = ScenarioOrigin::Mcp;
-            }
-            target.clone_from(&base.id);
-        }
+        let sandbox = self.read()?.sandbox.clone();
         // Nothing is stored until the whole batch has been accepted.
-        let (next, touched) = apply_edits(&base, ops)?;
-        let name = next.name.clone();
-        let issues = validate(&next);
+        let (outcome, created) = self.change_touching(Change::new(ChangeKind::Mcp, Origin::Mcp), |p| {
+            let mut base = find(p, &source)?.clone();
+            let mut redirected = None;
+            let mut created = false;
+            if base.locked {
+                redirected = Some(source.clone());
+                let reusable = sandbox
+                    .as_ref()
+                    .filter(|x| x.0 == source)
+                    .and_then(|x| find(p, &x.1).ok())
+                    .filter(|x| !x.locked)
+                    .cloned();
+                if let Some(r) = reusable {
+                    base = r;
+                } else {
+                    created = true;
+                    base.name = if es { "Propuesta MCP" } else { "MCP proposal" }.into();
+                    base.locked = false;
+                    base.origin = ScenarioOrigin::Mcp;
+                }
+            }
+            let (next, changed) = apply_edits(&base, ops)?;
+            let issues = validate(&next);
+            let id = if created {
+                insert(p, next)
+            } else {
+                let id = next.id.clone();
+                *find_mut(p, &id)? = next;
+                p.active_scenario.clone_from(&id);
+                id
+            };
+            let scenario_name = find(p, &id)?.name.clone();
+            let outcome = EditOutcome { scenario_id: id, scenario_name, redirected_from: redirected, touched: changed.clone(), issues };
+            Ok(((outcome, created), changed))
+        })?;
         if created {
-            s.project.scenarios.push(next);
-            s.sandbox = Some((source, target.clone()));
-        } else {
-            *find_mut(&mut s.project, &target)? = next;
+            self.write()?.sandbox = Some((source.clone(), outcome.scenario_id.clone()));
         }
-        s.project.active_scenario.clone_from(&target);
-        s.revision += 1;
-        push_undo(&mut s, UndoEntry { scenario_id: target.clone(), before: (!created).then_some(base), previous_active: previous_active.clone() });
-        drop(s);
-        self.changed(Origin::Mcp, &target, touched.clone(), Some(previous_active != target));
-        Ok(EditOutcome { scenario_id: target, scenario_name: name, redirected_from: redirected, touched, issues })
+        Ok(outcome)
     }
 
     /// Reverts the latest change made by a protocol client. Node positions
     /// moved by the user afterwards are kept.
     pub fn undo_remote(&self) -> Res<String> {
-        let active = {
+        let live = {
             let mut s = self.write()?;
-            let u = s.undo.pop().ok_or("there is no remote change to undo")?;
-            if let Some(mut before) = u.before {
-                let sc = find_mut(&mut s.project, &u.scenario_id)?;
-                for n in &mut before.nodes {
-                    if let Some(now) = sc.node(&n.id) {
-                        (n.x, n.y) = (now.x, now.y);
-                    }
-                }
-                before.name.clone_from(&sc.name);
-                before.locked = sc.locked;
-                *sc = before;
-            } else if s.project.scenarios.len() > 1 {
-                s.project.scenarios.retain(|x| x.id != u.scenario_id);
-            }
-            let fallback = s.project.scenarios[0].id.clone();
-            s.project.active_scenario = find(&s.project, &u.previous_active).map_or(fallback, |x| x.id.clone());
+            let before = s.project.clone();
+            let state = &mut *s;
+            state.history.revert_remote(&mut state.project)?;
+            refresh_stale(&mut state.project);
             s.revision += 1;
-            s.project.active_scenario.clone()
+            live_effect(&before, &s.project)
         };
-        self.changed(Origin::Ui, &active, Touched::default(), Some(true));
-        Ok(active)
+        self.announce(Origin::Ui, Touched::default(), live);
+        Ok(self.read()?.project.active_scenario.clone())
     }
 
     // -------------------------------------------------------------------- jobs
@@ -549,8 +556,9 @@ impl Hub {
     fn store_result(&self, simulated: &Scenario, r: &MonteCarloResult) -> Res<()> {
         let mut s = self.write()?;
         if let Ok(now) = find_mut(&mut s.project, &simulated.id) {
-            now.result_stale = !now.same_dynamics(simulated);
             now.last_result = Some(Box::new(r.clone()));
+            refresh_stale(&mut s.project);
+            s.new_results = true;
             s.revision += 1;
         }
         Ok(())
@@ -567,10 +575,9 @@ impl Hub {
         for (sc, item) in list.iter().zip(&r.items) {
             self.store_result(sc, &item.result)?;
         }
-        if let Ok(mut l) = self.latest.lock() {
-            l.0 = Some(r.clone());
-        }
-        self.emit(HubEvent::Comparison { origin, result: Box::new(r.clone()) });
+        let study = Study::new(now(), &list, &cal, slim_comparison(r.clone()));
+        let study = self.store_study(study, |p| &mut p.studies.comparison)?;
+        self.emit(HubEvent::Comparison { origin, result: Box::new(study) });
         Ok(r)
     }
 
@@ -581,15 +588,21 @@ impl Hub {
         };
         let req = OptimizeRequest { run: self.bounded(&req.run), ..req.clone() };
         let r = self.job(JobKind::Optimize, origin, |c| optimize(&sc, &cal, &req, c))?;
-        if let Ok(mut l) = self.latest.lock() {
-            l.1 = Some(r.clone());
-        }
-        self.emit(HubEvent::Optimization { origin, result: Box::new(r.clone()) });
+        let study = Study::new(now(), [&sc], &cal, slim_optimization(r.clone()));
+        let study = self.store_study(study, |p| &mut p.studies.optimization)?;
+        self.emit(HubEvent::Optimization { origin, result: Box::new(study) });
         Ok(r)
     }
 
-    pub fn latest(&self) -> (Option<Comparison>, Option<OptimizeResult>) {
-        self.latest.lock().map(|l| l.clone()).unwrap_or_default()
+    /// Keeps an outcome in the document; it may already be out of date if the
+    /// model was edited during the calculation.
+    fn store_study<T: Clone>(&self, study: Study<T>, slot: fn(&mut Project) -> &mut Option<Study<T>>) -> Res<Study<T>> {
+        let mut s = self.write()?;
+        *slot(&mut s.project) = Some(study.clone());
+        refresh_stale(&mut s.project);
+        s.new_results = true;
+        s.revision += 1;
+        Ok(slot(&mut s.project).clone().unwrap_or(study))
     }
 
     // -------------------------------------------------------------------- live
@@ -616,9 +629,60 @@ impl Hub {
     }
 }
 
-fn push_undo(s: &mut ProjectState, u: UndoEntry) {
-    s.undo.push(u);
-    if s.undo.len() > MAX_UNDO {
-        s.undo.remove(0);
+/// Description of a change for the history and the interface.
+struct Change {
+    kind: ChangeKind,
+    origin: Origin,
+    merge: Option<String>,
+}
+
+impl Change {
+    fn new(kind: ChangeKind, origin: Origin) -> Self {
+        Self { kind, origin, merge: None }
     }
+    fn merged(mut self, key: &str) -> Self {
+        self.merge = Some(key.into());
+        self
+    }
+}
+
+fn check_structure(sc: &Scenario) -> Res<()> {
+    let issues = validate_structure(sc);
+    if issues.is_empty() {
+        return Ok(());
+    }
+    Err(issues.into_iter().map(|i| i.message).collect::<Vec<_>>().join("; "))
+}
+
+/// Adds a scenario with a free identifier and name, and shows it.
+fn insert(p: &mut Project, mut sc: Scenario) -> String {
+    sc.id = new_scenario_id(p);
+    sc.name = unique_name(p, sc.name.trim());
+    let id = sc.id.clone();
+    p.scenarios.push(sc);
+    p.active_scenario.clone_from(&id);
+    id
+}
+
+/// What the live view needs after a change: `Some(true)` starts again,
+/// `Some(false)` replays the new model up to the current instant.
+fn live_effect(old: &Project, new: &Project) -> Option<bool> {
+    let (a, b) = (&old.settings, &new.settings);
+    let restart = old.active_scenario != new.active_scenario
+        || a.calendar != b.calendar
+        || a.time_unit != b.time_unit
+        || a.run.seed != b.run.seed
+        || a.run.warmup_sec != b.run.warmup_sec;
+    if restart {
+        return Some(true);
+    }
+    match (find(old, &old.active_scenario), find(new, &new.active_scenario)) {
+        (Ok(x), Ok(y)) if x.same_dynamics(y) => None,
+        _ => Some(false),
+    }
+}
+
+/// Seconds since 1970-01-01.
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }

@@ -7,12 +7,13 @@
 //! * weekly schedules have 168 hourly slots, slot 0 being Monday 00:00-01:00.
 
 use crate::monte_carlo::MonteCarloResult;
+use crate::study::Studies;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Version of the `.flowaxis` document format.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 /// Number of hourly slots in a weekly schedule.
 pub const SLOTS: usize = 168;
 /// Seconds in one hour.
@@ -41,6 +42,9 @@ pub struct Project {
     pub scenarios: Vec<Scenario>,
     /// Identifier of the scenario shown in the workbench.
     pub active_scenario: String,
+    /// Latest outcome of the analyses that involve several runs.
+    #[serde(default)]
+    pub studies: Studies,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -48,6 +52,10 @@ pub struct Project {
 pub struct ProjectMeta {
     pub name: String,
     pub description: String,
+    pub author: String,
+    /// Seconds since 1970-01-01; zero when unknown.
+    pub created: i64,
+    pub modified: i64,
 }
 
 /// Unit used to display (never to store) durations.
@@ -296,6 +304,21 @@ pub enum CompareOp {
     Ge,
     Lt,
     Le,
+}
+
+impl CompareOp {
+    /// Outcome of a comparison between numbers; `None` is "not comparable".
+    pub fn test(self, o: Option<std::cmp::Ordering>) -> bool {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        match self {
+            CompareOp::Eq => o == Some(Equal),
+            CompareOp::Ne => o != Some(Equal),
+            CompareOp::Gt => o == Some(Greater),
+            CompareOp::Ge => matches!(o, Some(Greater | Equal)),
+            CompareOp::Lt => o == Some(Less),
+            CompareOp::Le => matches!(o, Some(Less | Equal)),
+        }
+    }
 }
 
 /// Constant attribute value.

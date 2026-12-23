@@ -4,7 +4,7 @@ import { ChartCard, SERIES } from "../charts/plot";
 import { useFormat, type Formatter } from "../lib/format";
 import { useT } from "../lib/i18n";
 import { runMonteCarlo, select, selectScenario, setView, useApp, useScenario, useSettings } from "../lib/store";
-import type { Band, Bottleneck, Estimate, KpiName, MonteCarloResult, Scenario } from "../lib/types";
+import type { Band, Bottleneck, Estimate, KpiName, MonteCarloResult, RunWarning, Scenario } from "../lib/types";
 import { clonePlusOne } from "../studio/Studio";
 import { Button, cx, Empty, Field, Segmented, Select } from "../ui/controls";
 import { Icon } from "../ui/icons";
@@ -13,7 +13,7 @@ import { RunConfigBar } from "./RunConfigBar";
 /** Formats an indicator with its natural unit. */
 export function kpiText(k: KpiName, v: number | undefined, f: Formatter): string {
   if (v === undefined) return "–";
-  if (k.startsWith("lead") || k.startsWith("wait")) return f.dur(v);
+  if (k.startsWith("lead") || k.startsWith("wait") || k.startsWith("unfinished_age")) return f.dur(v);
   if (k.endsWith("_pct")) return f.pct(v);
   if (k.endsWith("cost_per_hour") || k === "revenue_per_hour" || k === "net_per_hour") return `${f.money(v)}/h`;
   if (k.endsWith("per_hour")) return `${f.num(v)}/h`;
@@ -49,7 +49,7 @@ export function MonteCarlo() {
   );
 }
 
-const CARDS: KpiName[] = ["throughput_per_hour", "wait_mean", "wait_p95", "lead_mean", "lead_p95", "sla_pct", "abandon_pct", "wip_mean", "efficiency_pct", "total_cost_per_hour"];
+const CARDS: KpiName[] = ["throughput_per_hour", "wait_mean", "wait_p95", "lead_mean", "lead_p95", "sla_pct", "abandon_pct", "wip_mean", "unfinished", "total_cost_per_hour"];
 const ALL: KpiName[] = [
   "throughput_per_hour",
   "arrivals_per_hour",
@@ -75,6 +75,9 @@ const ALL: KpiName[] = [
   "total_cost_per_hour",
   "revenue_per_hour",
   "net_per_hour",
+  "unfinished",
+  "unfinished_age_mean",
+  "unfinished_age_max",
 ];
 
 function Results({ result: r, scenario }: { result: MonteCarloResult; scenario: Scenario }) {
@@ -107,7 +110,7 @@ function Results({ result: r, scenario }: { result: MonteCarloResult; scenario: 
         })}
         {scenario.result_stale && <em className="note warn">{t("mc.stale")}</em>}
       </p>
-      {r.unstable_replications > 0 && <p className="note bad">{t("mc.unstable", { n: r.unstable_replications })}</p>}
+      <RunNotices result={r} />
       <div className="kpis">
         {CARDS.map((k) => (
           <KpiCard key={k} name={k} value={r.kpis[k]} />
@@ -195,6 +198,47 @@ function Results({ result: r, scenario }: { result: MonteCarloResult; scenario: 
         </div>
       </section>
     </>
+  );
+}
+
+/** Reasons to be careful with the figures of a run. */
+export function RunNotices({ result: r, title }: { result: MonteCarloResult; title?: string }) {
+  const t = useT();
+  const f = useFormat();
+  const scenario = useApp((s) => s.project?.scenarios.find((x) => x.id === r.scenario_id));
+  if (!r.warnings.length) return null;
+  const name = (id?: string) => scenario?.nodes.find((n) => n.id === id)?.name ?? id ?? "";
+  const text = (w: RunWarning) => {
+    switch (w.code) {
+      case "deadlock":
+        return t("warning.deadlock", {
+          n: w.value,
+          total: r.config.replications,
+          time: f.dur(r.deadlock?.first_sec),
+          nodes: r.deadlock?.nodes.map(name).join(", ") ?? "",
+        });
+      case "unstable":
+        return t("mc.unstable", { n: w.value });
+      case "sustained_growth":
+        return t("warning.growth", { name: name(w.node_id), n: f.num(w.value) });
+      case "unfinished":
+        return t("warning.unfinished", {
+          n: f.num(w.value),
+          mean: f.dur(r.kpis.unfinished_age_mean?.mean),
+          max: f.dur(r.kpis.unfinished_age_max?.max),
+          lead: f.dur(r.kpis.lead_mean?.mean),
+        });
+    }
+  };
+  return (
+    <div className="notices" role="status">
+      {title && <strong>{title}</strong>}
+      {r.warnings.map((w, i) => (
+        <p key={i} className={cx("note", w.code === "unfinished" ? "warn" : "bad")}>
+          {text(w)}
+        </p>
+      ))}
+    </div>
   );
 }
 

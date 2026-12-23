@@ -2,7 +2,7 @@ import { useRef, useState } from "react";
 import { useFormat } from "../lib/format";
 import { useT } from "../lib/i18n";
 import { NODE_TYPES } from "../lib/model";
-import { cloneScenario, loadTemplate, selectScenario, setScenarioInfo, store, useApp } from "../lib/store";
+import { cloneScenario, deleteScenario, loadTemplate, selectScenario, setScenarioInfo, useApp } from "../lib/store";
 import type { NodeType, Scenario, TemplateId } from "../lib/types";
 import { palettePick } from "../studio/palette";
 import { Button, cx, Section, TextInput } from "../ui/controls";
@@ -127,7 +127,7 @@ function ScenarioItem({ scenario: s, base, active }: { scenario: Scenario; base:
           small
           title={t("scenario.delete")}
           disabled={only || s.locked}
-          onClick={() => store.set({ dialog: { type: "delete_scenario", id: s.id } })}
+          onClick={() => void deleteScenario(s.id)}
         />
       </span>
     </li>

@@ -1,0 +1,820 @@
+{
+  "schema_version": 1,
+  "meta": {
+    "name": "Línea de producción industrial",
+    "description": "Buffers finitos con bloqueo, averías, cambios de formato y retrabajo."
+  },
+  "settings": {
+    "time_unit": "minutes",
+    "calendar": {
+      "enabled": true,
+      "start_day": 0,
+      "start_hour": 0.0
+    },
+    "currency": "€",
+    "run": {
+      "horizon_sec": 604800.0,
+      "warmup_sec": 86400.0,
+      "replications": 30,
+      "seed": 20260,
+      "max_threads": 0
+    }
+  },
+  "scenarios": [
+    {
+      "id": "base",
+      "name": "Base",
+      "description": "",
+      "origin": "base",
+      "locked": true,
+      "nodes": [
+        {
+          "id": "blanks",
+          "name": "Entrada de material",
+          "x": 60.0,
+          "y": 200.0,
+          "type": "source",
+          "config": {
+            "arrivals": {
+              "type": "interarrival",
+              "distribution": {
+                "type": "gamma",
+                "shape": 3.0,
+                "scale": 92.4
+              }
+            },
+            "batch_size": 1,
+            "classes": [
+              {
+                "category": "Pieza A",
+                "weight": 50.0,
+                "priority": 0
+              },
+              {
+                "category": "Pieza B",
+                "weight": 30.0,
+                "priority": 0
+              },
+              {
+                "category": "Pieza C",
+                "weight": 20.0,
+                "priority": 0
+              }
+            ]
+          },
+          "cost": {
+            "fixed_per_hour": 0.0,
+            "active_per_hour": 0.0,
+            "idle_per_hour": 0.0,
+            "holding_per_hour": 0.0,
+            "abandon_penalty": 0.0,
+            "sla_penalty": 0.0,
+            "revenue_per_entity": 0.0
+          }
+        },
+        {
+          "id": "stock",
+          "name": "Almacén de entrada",
+          "x": 260.0,
+          "y": 200.0,
+          "type": "queue",
+          "config": {
+            "discipline": "fifo",
+            "full_policy": "balking"
+          },
+          "cost": {
+            "fixed_per_hour": 0.0,
+            "active_per_hour": 0.0,
+            "idle_per_hour": 0.0,
+            "holding_per_hour": 3.5,
+            "abandon_penalty": 0.0,
+            "sla_penalty": 0.0,
+            "revenue_per_entity": 0.0
+          }
+        },
+        {
+          "id": "cutting",
+          "name": "Corte",
+          "x": 460.0,
+          "y": 200.0,
+          "type": "server",
+          "config": {
+            "capacity": 2,
+            "shift_policy": "finish_current",
+            "service": {
+              "type": "triangular",
+              "min": 240.0,
+              "mode": 360.0,
+              "max": 540.0
+            },
+            "failures": {
+              "mtbf": {
+                "type": "exponential",
+                "mean": 50400.0
+              },
+              "mttr": {
+                "type": "lognormal",
+                "mean": 2100.0,
+                "std_dev": 1200.0
+              }
+            },
+            "resource_priority": 0
+          },
+          "cost": {
+            "fixed_per_hour": 32.0,
+            "active_per_hour": 0.0,
+            "idle_per_hour": 0.0,
+            "holding_per_hour": 0.0,
+            "abandon_penalty": 0.0,
+            "sla_penalty": 0.0,
+            "revenue_per_entity": 0.0
+          }
+        },
+        {
+          "id": "buffer-1",
+          "name": "Buffer de mecanizado",
+          "x": 660.0,
+          "y": 200.0,
+          "type": "queue",
+          "config": {
+            "capacity": 6,
+            "discipline": "fifo",
+            "full_policy": "blocking"
+          },
+          "cost": {
+            "fixed_per_hour": 0.0,
+            "active_per_hour": 0.0,
+            "idle_per_hour": 0.0,
+            "holding_per_hour": 3.5,
+            "abandon_penalty": 0.0,
+            "sla_penalty": 0.0,
+            "revenue_per_entity": 0.0
+          }
+        },
+        {
+          "id": "machining",
+          "name": "Mecanizado CNC",
+          "x": 860.0,
+          "y": 200.0,
+          "type": "server",
+          "config": {
+            "capacity": 3,
+            "shift_policy": "finish_current",
+            "service": {
+              "type": "truncated_normal",
+              "mean": 570.0,
+              "std_dev": 84.0
+            },
+            "service_overrides": [
+              {
+                "category": "Pieza C",
+                "distribution": {
+                  "type": "truncated_normal",
+                  "mean": 720.0,
+                  "std_dev": 120.0
+                }
+              }
+            ],
+            "setup": {
+              "type": "uniform",
+              "min": 120.0,
+              "max": 300.0
+            },
+            "failures": {
+              "mtbf": {
+                "type": "weibull",
+                "shape": 1.6,
+                "scale": 72000.0
+              },
+              "mttr": {
+                "type": "gamma",
+                "shape": 2.0,
+                "scale": 1500.0
+              }
+            },
+            "resource_priority": 0
+          },
+          "cost": {
+            "fixed_per_hour": 41.0,
+            "active_per_hour": 8.0,
+            "idle_per_hour": 0.0,
+            "holding_per_hour": 0.0,
+            "abandon_penalty": 0.0,
+            "sla_penalty": 0.0,
+            "revenue_per_entity": 0.0
+          }
+        },
+        {
+          "id": "rework-q",
+          "name": "Cola de retrabajo",
+          "x": 660.0,
+          "y": 400.0,
+          "type": "queue",
+          "config": {
+            "discipline": "fifo",
+            "full_policy": "balking"
+          },
+          "cost": {
+            "fixed_per_hour": 0.0,
+            "active_per_hour": 0.0,
+            "idle_per_hour": 0.0,
+            "holding_per_hour": 3.5,
+            "abandon_penalty": 0.0,
+            "sla_penalty": 0.0,
+            "revenue_per_entity": 0.0
+          }
+        },
+        {
+          "id": "buffer-2",
+          "name": "Buffer de inspección",
+          "x": 1060.0,
+          "y": 200.0,
+          "type": "queue",
+          "config": {
+            "capacity": 4,
+            "discipline": "fifo",
+            "full_policy": "blocking"
+          },
+          "cost": {
+            "fixed_per_hour": 0.0,
+            "active_per_hour": 0.0,
+            "idle_per_hour": 0.0,
+            "holding_per_hour": 3.5,
+            "abandon_penalty": 0.0,
+            "sla_penalty": 0.0,
+            "revenue_per_entity": 0.0
+          }
+        },
+        {
+          "id": "inspection",
+          "name": "Inspección",
+          "x": 1260.0,
+          "y": 200.0,
+          "type": "server",
+          "config": {
+            "capacity": 1,
+            "shift_policy": "finish_current",
+            "service": {
+              "type": "empirical",
+              "points": [
+                {
+                  "value": 120.0,
+                  "weight": 25.0
+                },
+                {
+                  "value": 180.0,
+                  "weight": 45.0
+                },
+                {
+                  "value": 240.0,
+                  "weight": 22.0
+                },
+                {
+                  "value": 360.0,
+                  "weight": 8.0
+                }
+              ],
+              "interpolate": false
+            },
+            "resource_priority": 0
+          },
+          "cost": {
+            "fixed_per_hour": 24.0,
+            "active_per_hour": 0.0,
+            "idle_per_hour": 0.0,
+            "holding_per_hour": 0.0,
+            "abandon_penalty": 0.0,
+            "sla_penalty": 0.0,
+            "revenue_per_entity": 0.0
+          }
+        },
+        {
+          "id": "quality",
+          "name": "Control de calidad",
+          "x": 1460.0,
+          "y": 200.0,
+          "type": "router",
+          "config": {
+            "rule": "probabilistic"
+          },
+          "cost": {
+            "fixed_per_hour": 0.0,
+            "active_per_hour": 0.0,
+            "idle_per_hour": 0.0,
+            "holding_per_hour": 0.0,
+            "abandon_penalty": 0.0,
+            "sla_penalty": 0.0,
+            "revenue_per_entity": 0.0
+          }
+        },
+        {
+          "id": "finished",
+          "name": "Producto terminado",
+          "x": 1720.0,
+          "y": 130.0,
+          "type": "sink",
+          "config": {
+            "sla_target_sec": 7200.0,
+            "counts_as_completed": true
+          },
+          "cost": {
+            "fixed_per_hour": 0.0,
+            "active_per_hour": 0.0,
+            "idle_per_hour": 0.0,
+            "holding_per_hour": 0.0,
+            "abandon_penalty": 0.0,
+            "sla_penalty": 2.0,
+            "revenue_per_entity": 38.0
+          }
+        },
+        {
+          "id": "scrap",
+          "name": "Chatarra",
+          "x": 1720.0,
+          "y": 290.0,
+          "type": "sink",
+          "config": {
+            "counts_as_completed": false
+          },
+          "cost": {
+            "fixed_per_hour": 0.0,
+            "active_per_hour": 0.0,
+            "idle_per_hour": 0.0,
+            "holding_per_hour": 0.0,
+            "abandon_penalty": 0.0,
+            "sla_penalty": 0.0,
+            "revenue_per_entity": 0.0
+          }
+        }
+      ],
+      "edges": [
+        {
+          "id": "e1",
+          "from": "blanks",
+          "to": "stock",
+          "weight": 1.0
+        },
+        {
+          "id": "e2",
+          "from": "stock",
+          "to": "cutting",
+          "weight": 1.0
+        },
+        {
+          "id": "e3",
+          "from": "cutting",
+          "to": "buffer-1",
+          "weight": 1.0
+        },
+        {
+          "id": "e4",
+          "from": "buffer-1",
+          "to": "machining",
+          "weight": 1.0
+        },
+        {
+          "id": "e5",
+          "from": "machining",
+          "to": "buffer-2",
+          "weight": 1.0
+        },
+        {
+          "id": "e6",
+          "from": "buffer-2",
+          "to": "inspection",
+          "weight": 1.0
+        },
+        {
+          "id": "e7",
+          "from": "inspection",
+          "to": "quality",
+          "weight": 1.0
+        },
+        {
+          "id": "e8",
+          "from": "quality",
+          "to": "finished",
+          "weight": 92.0
+        },
+        {
+          "id": "e9",
+          "from": "quality",
+          "to": "rework-q",
+          "weight": 6.0
+        },
+        {
+          "id": "e10",
+          "from": "quality",
+          "to": "scrap",
+          "weight": 2.0
+        },
+        {
+          "id": "e11",
+          "from": "rework-q",
+          "to": "machining",
+          "weight": 1.0
+        }
+      ],
+      "schedules": [],
+      "result_stale": false
+    },
+    {
+      "id": "variant-1",
+      "name": "Cuarta CNC",
+      "description": "",
+      "origin": "user",
+      "locked": false,
+      "nodes": [
+        {
+          "id": "blanks",
+          "name": "Entrada de material",
+          "x": 60.0,
+          "y": 200.0,
+          "type": "source",
+          "config": {
+            "arrivals": {
+              "type": "interarrival",
+              "distribution": {
+                "type": "gamma",
+                "shape": 3.0,
+                "scale": 92.4
+              }
+            },
+            "batch_size": 1,
+            "classes": [
+              {
+                "category": "Pieza A",
+                "weight": 50.0,
+                "priority": 0
+              },
+              {
+                "category": "Pieza B",
+                "weight": 30.0,
+                "priority": 0
+              },
+              {
+                "category": "Pieza C",
+                "weight": 20.0,
+                "priority": 0
+              }
+            ]
+          },
+          "cost": {
+            "fixed_per_hour": 0.0,
+            "active_per_hour": 0.0,
+            "idle_per_hour": 0.0,
+            "holding_per_hour": 0.0,
+            "abandon_penalty": 0.0,
+            "sla_penalty": 0.0,
+            "revenue_per_entity": 0.0
+          }
+        },
+        {
+          "id": "stock",
+          "name": "Almacén de entrada",
+          "x": 260.0,
+          "y": 200.0,
+          "type": "queue",
+          "config": {
+            "discipline": "fifo",
+            "full_policy": "balking"
+          },
+          "cost": {
+            "fixed_per_hour": 0.0,
+            "active_per_hour": 0.0,
+            "idle_per_hour": 0.0,
+            "holding_per_hour": 3.5,
+            "abandon_penalty": 0.0,
+            "sla_penalty": 0.0,
+            "revenue_per_entity": 0.0
+          }
+        },
+        {
+          "id": "cutting",
+          "name": "Corte",
+          "x": 460.0,
+          "y": 200.0,
+          "type": "server",
+          "config": {
+            "capacity": 2,
+            "shift_policy": "finish_current",
+            "service": {
+              "type": "triangular",
+              "min": 240.0,
+              "mode": 360.0,
+              "max": 540.0
+            },
+            "failures": {
+              "mtbf": {
+                "type": "exponential",
+                "mean": 50400.0
+              },
+              "mttr": {
+                "type": "lognormal",
+                "mean": 2100.0,
+                "std_dev": 1200.0
+              }
+            },
+            "resource_priority": 0
+          },
+          "cost": {
+            "fixed_per_hour": 32.0,
+            "active_per_hour": 0.0,
+            "idle_per_hour": 0.0,
+            "holding_per_hour": 0.0,
+            "abandon_penalty": 0.0,
+            "sla_penalty": 0.0,
+            "revenue_per_entity": 0.0
+          }
+        },
+        {
+          "id": "buffer-1",
+          "name": "Buffer de mecanizado",
+          "x": 660.0,
+          "y": 200.0,
+          "type": "queue",
+          "config": {
+            "capacity": 6,
+            "discipline": "fifo",
+            "full_policy": "blocking"
+          },
+          "cost": {
+            "fixed_per_hour": 0.0,
+            "active_per_hour": 0.0,
+            "idle_per_hour": 0.0,
+            "holding_per_hour": 3.5,
+            "abandon_penalty": 0.0,
+            "sla_penalty": 0.0,
+            "revenue_per_entity": 0.0
+          }
+        },
+        {
+          "id": "machining",
+          "name": "Mecanizado CNC",
+          "x": 860.0,
+          "y": 200.0,
+          "type": "server",
+          "config": {
+            "capacity": 4,
+            "shift_policy": "finish_current",
+            "service": {
+              "type": "truncated_normal",
+              "mean": 570.0,
+              "std_dev": 84.0
+            },
+            "service_overrides": [
+              {
+                "category": "Pieza C",
+                "distribution": {
+                  "type": "truncated_normal",
+                  "mean": 720.0,
+                  "std_dev": 120.0
+                }
+              }
+            ],
+            "setup": {
+              "type": "uniform",
+              "min": 120.0,
+              "max": 300.0
+            },
+            "failures": {
+              "mtbf": {
+                "type": "weibull",
+                "shape": 1.6,
+                "scale": 72000.0
+              },
+              "mttr": {
+                "type": "gamma",
+                "shape": 2.0,
+                "scale": 1500.0
+              }
+            },
+            "resource_priority": 0
+          },
+          "cost": {
+            "fixed_per_hour": 41.0,
+            "active_per_hour": 8.0,
+            "idle_per_hour": 0.0,
+            "holding_per_hour": 0.0,
+            "abandon_penalty": 0.0,
+            "sla_penalty": 0.0,
+            "revenue_per_entity": 0.0
+          }
+        },
+        {
+          "id": "rework-q",
+          "name": "Cola de retrabajo",
+          "x": 660.0,
+          "y": 400.0,
+          "type": "queue",
+          "config": {
+            "discipline": "fifo",
+            "full_policy": "balking"
+          },
+          "cost": {
+            "fixed_per_hour": 0.0,
+            "active_per_hour": 0.0,
+            "idle_per_hour": 0.0,
+            "holding_per_hour": 3.5,
+            "abandon_penalty": 0.0,
+            "sla_penalty": 0.0,
+            "revenue_per_entity": 0.0
+          }
+        },
+        {
+          "id": "buffer-2",
+          "name": "Buffer de inspección",
+          "x": 1060.0,
+          "y": 200.0,
+          "type": "queue",
+          "config": {
+            "capacity": 4,
+            "discipline": "fifo",
+            "full_policy": "blocking"
+          },
+          "cost": {
+            "fixed_per_hour": 0.0,
+            "active_per_hour": 0.0,
+            "idle_per_hour": 0.0,
+            "holding_per_hour": 3.5,
+            "abandon_penalty": 0.0,
+            "sla_penalty": 0.0,
+            "revenue_per_entity": 0.0
+          }
+        },
+        {
+          "id": "inspection",
+          "name": "Inspección",
+          "x": 1260.0,
+          "y": 200.0,
+          "type": "server",
+          "config": {
+            "capacity": 1,
+            "shift_policy": "finish_current",
+            "service": {
+              "type": "empirical",
+              "points": [
+                {
+                  "value": 120.0,
+                  "weight": 25.0
+                },
+                {
+                  "value": 180.0,
+                  "weight": 45.0
+                },
+                {
+                  "value": 240.0,
+                  "weight": 22.0
+                },
+                {
+                  "value": 360.0,
+                  "weight": 8.0
+                }
+              ],
+              "interpolate": false
+            },
+            "resource_priority": 0
+          },
+          "cost": {
+            "fixed_per_hour": 24.0,
+            "active_per_hour": 0.0,
+            "idle_per_hour": 0.0,
+            "holding_per_hour": 0.0,
+            "abandon_penalty": 0.0,
+            "sla_penalty": 0.0,
+            "revenue_per_entity": 0.0
+          }
+        },
+        {
+          "id": "quality",
+          "name": "Control de calidad",
+          "x": 1460.0,
+          "y": 200.0,
+          "type": "router",
+          "config": {
+            "rule": "probabilistic"
+          },
+          "cost": {
+            "fixed_per_hour": 0.0,
+            "active_per_hour": 0.0,
+            "idle_per_hour": 0.0,
+            "holding_per_hour": 0.0,
+            "abandon_penalty": 0.0,
+            "sla_penalty": 0.0,
+            "revenue_per_entity": 0.0
+          }
+        },
+        {
+          "id": "finished",
+          "name": "Producto terminado",
+          "x": 1720.0,
+          "y": 130.0,
+          "type": "sink",
+          "config": {
+            "sla_target_sec": 7200.0,
+            "counts_as_completed": true
+          },
+          "cost": {
+            "fixed_per_hour": 0.0,
+            "active_per_hour": 0.0,
+            "idle_per_hour": 0.0,
+            "holding_per_hour": 0.0,
+            "abandon_penalty": 0.0,
+            "sla_penalty": 2.0,
+            "revenue_per_entity": 38.0
+          }
+        },
+        {
+          "id": "scrap",
+          "name": "Chatarra",
+          "x": 1720.0,
+          "y": 290.0,
+          "type": "sink",
+          "config": {
+            "counts_as_completed": false
+          },
+          "cost": {
+            "fixed_per_hour": 0.0,
+            "active_per_hour": 0.0,
+            "idle_per_hour": 0.0,
+            "holding_per_hour": 0.0,
+            "abandon_penalty": 0.0,
+            "sla_penalty": 0.0,
+            "revenue_per_entity": 0.0
+          }
+        }
+      ],
+      "edges": [
+        {
+          "id": "e1",
+          "from": "blanks",
+          "to": "stock",
+          "weight": 1.0
+        },
+        {
+          "id": "e2",
+          "from": "stock",
+          "to": "cutting",
+          "weight": 1.0
+        },
+        {
+          "id": "e3",
+          "from": "cutting",
+          "to": "buffer-1",
+          "weight": 1.0
+        },
+        {
+          "id": "e4",
+          "from": "buffer-1",
+          "to": "machining",
+          "weight": 1.0
+        },
+        {
+          "id": "e5",
+          "from": "machining",
+          "to": "buffer-2",
+          "weight": 1.0
+        },
+        {
+          "id": "e6",
+          "from": "buffer-2",
+          "to": "inspection",
+          "weight": 1.0
+        },
+        {
+          "id": "e7",
+          "from": "inspection",
+          "to": "quality",
+          "weight": 1.0
+        },
+        {
+          "id": "e8",
+          "from": "quality",
+          "to": "finished",
+          "weight": 92.0
+        },
+        {
+          "id": "e9",
+          "from": "quality",
+          "to": "rework-q",
+          "weight": 6.0
+        },
+        {
+          "id": "e10",
+          "from": "quality",
+          "to": "scrap",
+          "weight": 2.0
+        },
+        {
+          "id": "e11",
+          "from": "rework-q",
+          "to": "machining",
+          "weight": 1.0
+        }
+      ],
+      "schedules": [],
+      "result_stale": false
+    }
+  ],
+  "active_scenario": "base"
+}

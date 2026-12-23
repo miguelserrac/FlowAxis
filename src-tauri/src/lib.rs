@@ -155,6 +155,8 @@ pub fn run() {
             commands::delete_scenario,
             commands::set_scenario_info,
             commands::update_settings,
+            commands::undo,
+            commands::redo,
             commands::undo_mcp,
             commands::validate_scenario,
             commands::diff,

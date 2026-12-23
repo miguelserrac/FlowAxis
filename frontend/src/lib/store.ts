@@ -10,7 +10,8 @@ import { ipc } from "./ipc";
 import { live, onFrame, setLiveIndex } from "./live";
 import { pruneGraph } from "./model";
 import type {
-  Comparison,
+  ChangeKind,
+  DocumentStatus,
   Graph,
   HubEvent,
   Issue,
@@ -18,7 +19,6 @@ import type {
   LiveIndex,
   McpStatus,
   Meta,
-  OptimizeResult,
   Origin,
   Preferences,
   Project,
@@ -41,8 +41,7 @@ export interface Toast {
 }
 export type Dialog =
   | { type: "locked"; edit: Edit }
-  | { type: "discard"; proceed: () => void }
-  | { type: "delete_scenario"; id: string };
+  | { type: "discard"; proceed: () => void };
 
 export type Edit = (g: Graph) => Graph;
 
@@ -51,21 +50,17 @@ interface State {
   fatal: string | null;
   project: Project | null;
   path: string | null;
-  dirty: boolean;
-  mcpUndo: number;
+  /** Unsaved changes and what can be undone, as told by the core. */
+  status: DocumentStatus;
   view: View;
   selection: Selection;
   issues: Issue[];
-  canUndo: boolean;
-  canRedo: boolean;
   prefs: Preferences;
   mcp: McpStatus;
   /** Timestamp of the last protocol activity, for the indicator pulse. */
   mcpPulse: number;
   liveError: string | null;
   job: { kind: JobKind; origin: Origin; progress: number } | null;
-  comparison: Comparison | null;
-  optimization: OptimizeResult | null;
   toasts: Toast[];
   dialog: Dialog | null;
   leftOpen: boolean;
@@ -84,13 +79,10 @@ export const store = createStore<State>({
   fatal: null,
   project: null,
   path: null,
-  dirty: false,
-  mcpUndo: 0,
+  status: { dirty: false, undo: null, redo: null, mcp_undo: 0 },
   view: "studio",
   selection: NO_SELECTION,
   issues: [],
-  canUndo: false,
-  canRedo: false,
   prefs: {
     lang: "es",
     theme: "dark",
@@ -107,8 +99,6 @@ export const store = createStore<State>({
   mcpPulse: 0,
   liveError: null,
   job: null,
-  comparison: null,
-  optimization: null,
   toasts: [],
   dialog: null,
   leftOpen: true,
@@ -159,8 +149,7 @@ function applyView(v: ProjectView, keepSelection = true) {
   store.set((s) => ({
     project: v.project,
     path: v.path,
-    dirty: v.dirty,
-    mcpUndo: v.mcp_undo,
+    status: v.status,
     selection: keepSelection
       ? { nodes: s.selection.nodes.filter((id) => nodes.has(id)), edges: s.selection.edges.filter((id) => edges.has(id)) }
       : NO_SELECTION,
@@ -199,47 +188,32 @@ async function refreshIssues() {
 
 // ------------------------------------------------------------------- editing
 
-interface History {
-  past: Graph[];
-  future: Graph[];
-}
-const histories = new Map<string, History>();
-const historyOf = (id: string): History => {
-  let h = histories.get(id);
-  if (!h) histories.set(id, (h = { past: [], future: [] }));
-  return h;
-};
 const graphOf = (s: Scenario): Graph => ({ nodes: s.nodes, edges: s.edges, schedules: s.schedules });
 
-let pending: { id: string; timer: number } | null = null;
+let pending: { id: string; timer: number; merge?: string } | null = null;
 let sending: Promise<void> = Promise.resolve();
 let inFlight = 0;
-let mergeKey = "";
-let mergeAt = 0;
 
-function replaceGraph(id: string, g: Graph, dynamics = true) {
+function replaceGraph(id: string, g: Graph, dynamics: boolean, merge?: string) {
   const { project } = store.get();
   if (!project) return;
-  const h = historyOf(id);
-  store.set({
-    dirty: true,
-    canUndo: h.past.length > 0,
-    canRedo: h.future.length > 0,
+  store.set((s) => ({
+    status: { ...s.status, dirty: true, undo: dynamics ? "model" : "layout", redo: null },
     project: {
       ...project,
-      scenarios: project.scenarios.map((s) =>
-        s.id === id ? { ...s, ...g, result_stale: s.result_stale || (dynamics && !!s.last_result) } : s,
+      scenarios: project.scenarios.map((x) =>
+        x.id === id ? { ...x, ...g, result_stale: x.result_stale || (dynamics && !!x.last_result) } : x,
       ),
     },
-  });
+  }));
   if (pending) clearTimeout(pending.timer);
-  pending = { id, timer: window.setTimeout(() => void flush().catch(fail), 140) };
+  pending = { id, merge, timer: window.setTimeout(() => void flush().catch(fail), 140) };
 }
 
 /** Sends the pending edit, if any. */
 export function flush(): Promise<void> {
   if (!pending) return sending;
-  const { id, timer } = pending;
+  const { id, timer, merge } = pending;
   clearTimeout(timer);
   pending = null;
   const sc = store.get().project?.scenarios.find((s) => s.id === id);
@@ -250,8 +224,10 @@ export function flush(): Promise<void> {
     .catch(() => undefined)
     .then(async () => {
       try {
-        await ipc.updateScenario(id, g);
+        const status = await ipc.updateScenario(id, g, merge);
         inFlight--;
+        // The core knows whether the edit was undoing itself, for example.
+        if (!pending && inFlight === 0) store.set({ status });
       } catch (e) {
         inFlight--;
         // The core rejected the edit: go back to the last accepted document.
@@ -274,75 +250,50 @@ export function edit(change: Edit, opts: { merge?: string; layout?: boolean } = 
     store.set({ dialog: { type: "locked", edit: change } });
     return;
   }
-  const before = graphOf(sc);
-  const after = pruneGraph(change(before));
-  const h = historyOf(sc.id);
-  const now = performance.now();
-  if (!opts.merge || opts.merge !== mergeKey || now - mergeAt > 1200) {
-    h.past = [...h.past.slice(-99), before];
-  }
-  h.future = [];
-  mergeKey = opts.merge ?? "";
-  mergeAt = now;
-  replaceGraph(sc.id, after, !opts.layout);
+  const merge = opts.merge ?? (opts.layout ? "layout" : undefined);
+  // Each step of the history reaches the core on its own.
+  if (pending && (!merge || pending.merge !== merge)) void flush().catch(fail);
+  replaceGraph(sc.id, pruneGraph(change(graphOf(sc))), !opts.layout, merge);
 }
 
-function travel(from: "past" | "future", to: "past" | "future") {
-  const sc = activeOf(store.get().project);
-  if (!sc || sc.locked) return;
-  const h = historyOf(sc.id);
-  const g = h[from].pop();
-  if (!g) return;
-  h[to].push(graphOf(sc));
-  mergeKey = "";
-  replaceGraph(sc.id, g);
-  const nodes = new Set(g.nodes.map((n) => n.id));
-  const edges = new Set(g.edges.map((e) => e.id));
-  store.set((s) => ({
-    selection: { nodes: s.selection.nodes.filter((i) => nodes.has(i)), edges: s.selection.edges.filter((i) => edges.has(i)) },
-  }));
+async function travel(go: () => Promise<ChangeKind | null>) {
+  await run(async () => {
+    if (await go()) await refresh();
+  });
 }
-export const undo = () => travel("past", "future");
-export const redo = () => travel("future", "past");
-
-function syncHistoryFlags() {
-  const id = store.get().project?.active_scenario;
-  const h = id ? historyOf(id) : null;
-  store.set({ canUndo: !!h?.past.length, canRedo: !!h?.future.length });
-}
+/** Undoes the latest change of the project, whatever view it was made in. */
+export const undo = () => travel(ipc.undo);
+export const redo = () => travel(ipc.redo);
 
 export const select = (selection: Selection) => store.set({ selection });
 export const setView = (view: View) => store.set({ view });
 
 // ----------------------------------------------------------------- scenarios
 
-async function afterScenarioChange() {
-  await refresh();
-  syncHistoryFlags();
-}
 export const selectScenario = (id: string) =>
   run(async () => {
     if (store.get().project?.active_scenario === id) return;
     await ipc.selectScenario(id);
-    await afterScenarioChange();
+    await refresh();
   });
 export const cloneScenario = (id: string, name?: string) =>
   run(async () => {
     const created = await ipc.cloneScenario(id, name);
-    await afterScenarioChange();
+    await refresh();
     return created;
   });
 export const cloneWithCapacity = (id: string, values: [string, number][], name: string, optimizer: boolean) =>
   run(async () => {
     const created = await ipc.cloneWithCapacity(id, values, name, optimizer);
-    await afterScenarioChange();
+    await refresh();
     return created;
   });
 export const deleteScenario = (id: string) =>
   run(async () => {
+    const name = store.get().project?.scenarios.find((s) => s.id === id)?.name ?? "";
     await ipc.deleteScenario(id);
-    histories.delete(id);
-    await afterScenarioChange();
+    toast(t("toast.scenario_deleted", { name }));
+    await refresh();
   });
 export const setScenarioInfo = (id: string, info: { name?: string; locked?: boolean }) =>
   run(async () => {
@@ -352,7 +303,7 @@ export const setScenarioInfo = (id: string, info: { name?: string; locked?: bool
 export const undoMcp = () =>
   run(async () => {
     await ipc.undoMcp();
-    await afterScenarioChange();
+    await refresh();
   });
 
 /** Resolves the dialog shown when a locked scenario is edited. */
@@ -371,7 +322,7 @@ export function updateSettings(change: Partial<Settings>, meta?: Partial<Meta>) 
   if (!project) return;
   const settings = { ...project.settings, ...change };
   const next = { ...project.meta, ...meta };
-  store.set({ dirty: true, project: { ...project, settings, meta: next } });
+  store.set((s) => ({ status: { ...s.status, dirty: true, undo: "settings", redo: null }, project: { ...project, settings, meta: next } }));
   void run(() => ipc.updateSettings(next, settings));
 }
 
@@ -389,13 +340,12 @@ export async function setPreferences(change: Partial<Preferences>) {
 
 /** Asks before losing unsaved work. */
 function guarded(proceed: () => void) {
-  if (store.get().dirty) store.set({ dialog: { type: "discard", proceed } });
+  if (store.get().status.dirty) store.set({ dialog: { type: "discard", proceed } });
   else proceed();
 }
 function opened(v: ProjectView) {
-  histories.clear();
   camera.fit = true;
-  store.set({ comparison: null, optimization: null, scheduleId: null, canUndo: false, canRedo: false });
+  store.set({ scheduleId: null });
   applyView(v, false);
 }
 export const openProject = (path?: string) =>
@@ -418,7 +368,7 @@ export const saveProject = (saveAs = false) =>
   run(async () => {
     const path = await ipc.save(saveAs);
     if (!path) return false;
-    store.set({ path, dirty: false });
+    await refresh();
     toast(t("toast.saved"));
     return true;
   });
@@ -448,9 +398,9 @@ export const remoteTouch = { nodes: new Set<string>(), edges: new Set<string>(),
 function onHub(e: HubEvent) {
   switch (e.type) {
     case "project_changed": {
-      const { origin, touched, mcp_undo } = e.data;
+      const { origin, touched, status } = e.data;
       if (origin === "ui") {
-        store.set({ mcpUndo: mcp_undo });
+        if (!pending && inFlight === 0) store.set({ status });
         return;
       }
       remoteTouch.nodes = new Set(touched.nodes);
@@ -460,7 +410,7 @@ function onHub(e: HubEvent) {
         clearTimeout(pending.timer);
         pending = null;
       }
-      void afterScenarioChange();
+      void refresh();
       if (touched.nodes.length + touched.edges.length > 0) toast(t("toast.mcp_edit"), "mcp");
       return;
     }
@@ -475,10 +425,9 @@ function onHub(e: HubEvent) {
       void refresh();
       return;
     case "comparison":
-      store.set({ comparison: e.data.result });
-      return;
     case "optimization":
-      store.set({ optimization: e.data.result });
+      // The outcome is part of the document.
+      void refresh();
       return;
     case "live_index":
       setLiveIndex(e.data as LiveIndex);
@@ -514,9 +463,9 @@ export async function start() {
   }
   let title = "";
   const retitle = () => {
-    const { project, path, dirty } = store.get();
+    const { project, path, status } = store.get();
     const file = path?.split(/[\\/]/).pop() ?? project?.meta.name ?? "";
-    const next = `${dirty ? "● " : ""}${file ? `${file} — ` : ""}FlowAxis`;
+    const next = `${status.dirty ? "● " : ""}${file ? `${file} — ` : ""}FlowAxis`;
     if (next !== title) {
       title = next;
       document.title = next;

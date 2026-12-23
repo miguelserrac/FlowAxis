@@ -2,7 +2,7 @@
 
 use crate::bottleneck::{diagnose, Bottleneck};
 use crate::compile::{CKind, CompiledModel};
-use crate::engine::{Engine, EngineOptions, NodeAcc, C};
+use crate::engine::{Deadlock, Engine, EngineOptions, NodeAcc, C};
 use crate::model::*;
 use crate::stats::{percentile, Estimate, Histogram, Sketch, Welford};
 use rayon::prelude::*;
@@ -20,7 +20,7 @@ pub const HISTOGRAM_BINS: usize = 60;
 const SLICES: u64 = 50;
 
 /// Names of the system indicators, in presentation order.
-pub const KPIS: [&str; 24] = [
+pub const KPIS: [&str; 27] = [
     "throughput_per_hour",
     "arrivals_per_hour",
     "wip_mean",
@@ -45,13 +45,16 @@ pub const KPIS: [&str; 24] = [
     "total_cost_per_hour",
     "revenue_per_hour",
     "net_per_hour",
+    "unfinished",
+    "unfinished_age_mean",
+    "unfinished_age_max",
 ];
 
 /// Whether a larger value is an improvement; `None` for neutral indicators.
 pub fn higher_is_better(kpi: &str) -> Option<bool> {
     match kpi {
         "throughput_per_hour" | "sla_pct" | "efficiency_pct" | "revenue_per_hour" | "net_per_hour" => Some(true),
-        "arrivals_per_hour" => None,
+        "arrivals_per_hour" | "unfinished_age_max" => None,
         _ => Some(false),
     }
 }
@@ -132,10 +135,49 @@ pub struct Series {
     pub wait_sec: Band,
 }
 
+/// Something that limits what can be concluded from a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WarningCode {
+    /// Replications that stopped because blocks waited for each other forever.
+    /// `value` is how many.
+    Deadlock,
+    /// Replications stopped because the work in progress grew without limit.
+    Unstable,
+    /// A waiting line that keeps growing. `value` is entities per hour.
+    SustainedGrowth,
+    /// Many entities had not finished, so times of completed ones look better
+    /// than what everybody suffered. `value` is the mean number still inside.
+    Unfinished,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RunWarning {
+    pub code: WarningCode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    pub value: f64,
+}
+
+/// Replications that ended in a circular wait. Their indicators only cover the
+/// time until that instant.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DeadlockReport {
+    pub replications: u32,
+    /// Earliest and mean simulated instant, in seconds from the start.
+    pub first_sec: f64,
+    pub mean_sec: f64,
+    /// Blocks that waited for each other in the earliest case.
+    pub nodes: Vec<String>,
+}
+
 /// Aggregated outcome of a Monte Carlo run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct MonteCarloResult {
     pub scenario_id: String,
+    /// Fingerprint of the simulated model; empty in documents of format 1.
+    #[serde(default)]
+    pub model: String,
     pub config: RunConfig,
     /// System indicators by name. Absent when they do not apply.
     pub kpis: BTreeMap<String, Estimate>,
@@ -150,6 +192,10 @@ pub struct MonteCarloResult {
     pub events: u64,
     /// Replications stopped because the work in progress grew without limit.
     pub unstable_replications: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadlock: Option<DeadlockReport>,
+    #[serde(default)]
+    pub warnings: Vec<RunWarning>,
     /// Largest engine heap among replicas, in bytes.
     pub engine_bytes: u64,
     pub elapsed_ms: u64,
@@ -180,7 +226,8 @@ pub(crate) struct Replica {
     nodes: Vec<NodeReplica>,
     series: [Vec<f32>; 4],
     events: u64,
-    unstable: bool,
+    pub unstable: bool,
+    pub deadlock: Option<Deadlock>,
     bytes: u64,
 }
 
@@ -241,6 +288,8 @@ pub(crate) fn system_kpis(m: &CompiledModel, e: &Engine) -> [f64; KPIS.len()] {
         }
     }
     let total = cost[0] + cost[1] + cost[2];
+    let inside = e.unfinished();
+    let age = |x: f64| if inside.count > 0 { x } else { f64::NAN };
     [
         done / hours,
         t.arrivals as f64 / hours,
@@ -266,6 +315,9 @@ pub(crate) fn system_kpis(m: &CompiledModel, e: &Engine) -> [f64; KPIS.len()] {
         total,
         cost[3],
         cost[3] - total,
+        f64::from(inside.count),
+        age(inside.age_mean),
+        age(inside.age_max),
     ]
 }
 
@@ -330,12 +382,15 @@ pub(crate) fn run_replicas(
             if ctl.is_cancelled() {
                 return None;
             }
-            if !e.unstable {
+            if !e.stopped() {
                 e.run_until(if k == SLICES { total } else { total * k as f64 / SLICES as f64 });
             }
             ctl.done.fetch_add(1, Ordering::Relaxed);
         }
         e.sync();
+        if e.deadlock.is_some() {
+            e.freeze_series(total);
+        }
         if let Some(s) = sketches {
             if let Ok(mut g) = s.lock() {
                 g.0.merge(&e.totals.lead);
@@ -353,6 +408,7 @@ pub(crate) fn run_replicas(
             series,
             events: e.events,
             unstable: e.unstable,
+            deadlock: e.deadlock.clone(),
             bytes: e.memory_bytes() as u64,
         })
     };
@@ -428,6 +484,8 @@ pub(crate) fn aggregate(
             }
         })
         .collect();
+    let deadlock = deadlocks(sc, reps);
+    let warnings = warnings(sc, cfg, reps, &kpis, &nodes, deadlock.as_ref());
     let sla = sc
         .nodes
         .iter()
@@ -435,6 +493,7 @@ pub(crate) fn aggregate(
         .fold(f64::INFINITY, f64::min);
     MonteCarloResult {
         scenario_id: sc.id.clone(),
+        model: String::new(),
         config: cfg.clone(),
         kpis,
         bottlenecks: diagnose(sc, m, &nodes),
@@ -451,9 +510,62 @@ pub(crate) fn aggregate(
         sla_target_sec: sla.is_finite().then_some(sla),
         events: reps.iter().map(|r| r.events).sum(),
         unstable_replications: reps.iter().filter(|r| r.unstable).count() as u32,
+        deadlock,
+        warnings,
         engine_bytes: reps.iter().map(|r| r.bytes).max().unwrap_or(0),
         elapsed_ms,
     }
+}
+
+fn deadlocks(sc: &Scenario, reps: &[Replica]) -> Option<DeadlockReport> {
+    let found: Vec<&Deadlock> = reps.iter().filter_map(|r| r.deadlock.as_ref()).collect();
+    let first = found.iter().min_by(|a, b| a.time.total_cmp(&b.time))?;
+    Some(DeadlockReport {
+        replications: found.len() as u32,
+        first_sec: first.time,
+        mean_sec: found.iter().map(|d| d.time).sum::<f64>() / found.len() as f64,
+        nodes: first.nodes.iter().map(|i| sc.nodes[*i as usize].id.clone()).collect(),
+    })
+}
+
+/// Entities that must accumulate during the run before talking about growth.
+const GROWTH_MIN: f64 = 3.0;
+
+fn warnings(
+    sc: &Scenario,
+    cfg: &RunConfig,
+    reps: &[Replica],
+    kpis: &BTreeMap<String, Estimate>,
+    nodes: &[NodeStats],
+    deadlock: Option<&DeadlockReport>,
+) -> Vec<RunWarning> {
+    let mut out = Vec::new();
+    let mut warn = |code, node_id: Option<&str>, value| out.push(RunWarning { code, node_id: node_id.map(Into::into), value });
+    if let Some(d) = deadlock {
+        warn(WarningCode::Deadlock, d.nodes.first().map(String::as_str), f64::from(d.replications));
+    }
+    let unstable = reps.iter().filter(|r| r.unstable).count();
+    if unstable > 0 {
+        warn(WarningCode::Unstable, None, unstable as f64);
+    }
+    // A line that only grows gains during the run twice its mean length; one
+    // that fluctuates gains a small part of it.
+    let hours = cfg.horizon_sec / HOUR;
+    for (i, n) in sc.nodes.iter().enumerate() {
+        let g = estimate(reps.iter().filter(|r| r.deadlock.is_none()).map(|r| r.nodes[i].plain[8]));
+        let gained = g.mean * hours;
+        if g.n > 0 && g.ci_low > 0.0 && gained >= GROWTH_MIN && gained > 1.2 * nodes[i].waiting.mean {
+            warn(WarningCode::SustainedGrowth, Some(&n.id), g.mean);
+        }
+    }
+    let k = |name: &str| kpis.get(name).map_or(0.0, |e| e.mean);
+    let inside = k("unfinished");
+    let entered = inside + k("throughput_per_hour") * hours;
+    let share = if entered > 0.0 { inside / entered } else { 0.0 };
+    if inside >= 5.0 && (share >= 0.05 || (share >= 0.01 && k("unfinished_age_mean") > 3.0 * k("lead_mean"))) {
+        warn(WarningCode::Unfinished, None, inside);
+    }
+    out
 }
 
 /// Runs a scenario and also returns the per-replica indicators.
@@ -469,7 +581,8 @@ pub(crate) fn run_detailed(
     let sketches = Mutex::new((Sketch::default(), Sketch::default()));
     let reps = run_replicas(&m, cfg, SERIES_BUCKETS, Some(&sketches), ctl)?;
     let sketches = sketches.into_inner().map_err(|_| "worker failure".to_string())?;
-    let res = aggregate(sc, &m, cfg, &reps, &sketches, t0.elapsed().as_millis() as u64);
+    let mut res = aggregate(sc, &m, cfg, &reps, &sketches, t0.elapsed().as_millis() as u64);
+    res.model = crate::study::fingerprint(sc, calendar);
     Ok((res, reps))
 }
 

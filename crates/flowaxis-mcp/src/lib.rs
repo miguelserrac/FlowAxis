@@ -5,6 +5,7 @@
 
 pub mod bridge;
 pub mod hub;
+pub mod history;
 pub mod http;
 pub mod live;
 pub mod server;

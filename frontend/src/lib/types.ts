@@ -23,6 +23,9 @@ export interface Settings {
 export interface Meta {
   name: string;
   description: string;
+  author: string;
+  created: number;
+  modified: number;
 }
 export interface Project {
   schema_version: number;
@@ -30,6 +33,7 @@ export interface Project {
   settings: Settings;
   scenarios: Scenario[];
   active_scenario: string;
+  studies: Studies;
 }
 export type ScenarioOrigin = "base" | "user" | "mcp" | "optimizer";
 export interface Scenario extends Graph {
@@ -200,7 +204,10 @@ export type KpiName =
   | "penalty_cost_per_hour"
   | "total_cost_per_hour"
   | "revenue_per_hour"
-  | "net_per_hour";
+  | "net_per_hour"
+  | "unfinished"
+  | "unfinished_age_mean"
+  | "unfinished_age_max";
 export interface NodeStats {
   node_id: string;
   utilization: Estimate;
@@ -246,6 +253,11 @@ export interface Band {
   p50: number[];
   p90: number[];
 }
+export interface RunWarning {
+  code: "deadlock" | "unstable" | "sustained_growth" | "unfinished";
+  node_id?: string;
+  value: number;
+}
 export interface MonteCarloResult {
   scenario_id: string;
   config: RunConfig;
@@ -258,6 +270,8 @@ export interface MonteCarloResult {
   sla_target_sec?: number;
   events: number;
   unstable_replications: number;
+  deadlock?: { replications: number; first_sec: number; mean_sec: number; nodes: string[] };
+  warnings: RunWarning[];
   engine_bytes: number;
   elapsed_ms: number;
 }
@@ -309,6 +323,7 @@ export interface Candidate {
   pareto_wait: boolean;
   pareto_sla: boolean;
   feasible: boolean;
+  failed_replications: number;
 }
 export interface OptimizeResult {
   scenario_id: string;
@@ -355,6 +370,8 @@ export interface StateFrame {
   speed: number;
   warm: boolean;
   unstable: boolean;
+  /** Indices of the blocks that wait for each other forever. */
+  deadlock: number[] | null;
   nodes: NodeFrame[];
   moves: [edge: number, category: number, priority: number, step: number][];
   kpis: LiveKpis;
@@ -372,13 +389,13 @@ export type JobKind = "monte_carlo" | "compare" | "optimize";
 export type HubEvent =
   | {
       type: "project_changed";
-      data: { revision: number; origin: Origin; scenario_id: string; touched: { nodes: string[]; edges: string[] }; mcp_undo: number };
+      data: { revision: number; origin: Origin; scenario_id: string; touched: { nodes: string[]; edges: string[] }; status: DocumentStatus };
     }
   | { type: "job_progress"; data: { kind: JobKind; origin: Origin; progress: number } }
   | { type: "job_done"; data: { kind: JobKind; origin: Origin; error: string | null } }
   | { type: "monte_carlo"; data: { origin: Origin; scenario_id: string } }
-  | { type: "comparison"; data: { origin: Origin; result: Comparison } }
-  | { type: "optimization"; data: { origin: Origin; result: OptimizeResult } }
+  | { type: "comparison"; data: { origin: Origin; result: Study<Comparison> } }
+  | { type: "optimization"; data: { origin: Origin; result: Study<OptimizeResult> } }
   | { type: "live_index"; data: LiveIndex }
   | { type: "live_unavailable"; data: { reason: string } }
   | { type: "mcp_activity"; data: { tool: string } };
@@ -387,8 +404,25 @@ export interface ProjectView {
   project: Project;
   path: string | null;
   revision: number;
+  status: DocumentStatus;
+}
+export type ChangeKind = "model" | "layout" | "settings" | "create_scenario" | "delete_scenario" | "scenario_info" | "mcp" | "revert_mcp";
+export interface DocumentStatus {
   dirty: boolean;
+  undo: ChangeKind | null;
+  redo: ChangeKind | null;
   mcp_undo: number;
+}
+/** Outcome of an analysis stored in the document. */
+export interface Study<T> {
+  at: number;
+  stale: boolean;
+  models: Record<string, string>;
+  result: T;
+}
+export interface Studies {
+  comparison?: Study<Comparison>;
+  optimization?: Study<OptimizeResult>;
 }
 export interface Preferences {
   lang: "es" | "en";

@@ -8,7 +8,8 @@ use flowaxis_core::compare::{diff_scenarios, DiffEntry};
 use flowaxis_core::dist::{density_preview, DensityPreview};
 use flowaxis_core::templates::{build, Template};
 use flowaxis_core::*;
-use flowaxis_mcp::hub::ProjectView;
+use flowaxis_mcp::history::ChangeKind;
+use flowaxis_mcp::hub::{DocumentStatus, ProjectView};
 use flowaxis_mcp::live::{LiveCommand, LiveStatus};
 use flowaxis_mcp::{Hub, Origin};
 use serde::{Deserialize, Serialize};
@@ -72,8 +73,8 @@ pub fn get_project(app: State<'_, App>) -> Res<ProjectView> {
 // ------------------------------------------------------------------ scenarios
 
 #[tauri::command]
-pub fn update_scenario(app: State<'_, App>, id: String, nodes: Vec<Node>, edges: Vec<Edge>, schedules: Vec<Schedule>) -> Res<u64> {
-    app.hub.update_scenario(&id, nodes, edges, schedules)
+pub fn update_scenario(app: State<'_, App>, id: String, nodes: Vec<Node>, edges: Vec<Edge>, schedules: Vec<Schedule>, merge: Option<String>) -> Res<DocumentStatus> {
+    app.hub.update_scenario(&id, nodes, edges, schedules, merge)
 }
 
 #[tauri::command]
@@ -93,7 +94,7 @@ pub fn clone_with_capacity(app: State<'_, App>, id: String, values: Vec<(String,
 
 #[tauri::command]
 pub fn delete_scenario(app: State<'_, App>, id: String) -> Res<()> {
-    app.hub.delete_scenario(&id)
+    app.hub.delete_scenario(&id, Origin::Ui)
 }
 
 #[tauri::command]
@@ -104,6 +105,17 @@ pub fn set_scenario_info(app: State<'_, App>, id: String, name: Option<String>, 
 #[tauri::command]
 pub fn update_settings(app: State<'_, App>, meta: ProjectMeta, settings: ProjectSettings) -> Res<()> {
     app.hub.update_meta(meta, settings)
+}
+
+/// Undoes the latest change of the project; `None` when there is nothing left.
+#[tauri::command]
+pub fn undo(app: State<'_, App>) -> Res<Option<ChangeKind>> {
+    app.hub.undo()
+}
+
+#[tauri::command]
+pub fn redo(app: State<'_, App>) -> Res<Option<ChangeKind>> {
+    app.hub.redo()
 }
 
 #[tauri::command]

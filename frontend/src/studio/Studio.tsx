@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { useT, type Key } from "../lib/i18n";
-import { formatter } from "../lib/format";
+import { formatter, useFormat } from "../lib/format";
 import { ipc } from "../lib/ipc";
 import { live, repaint, useHud } from "../lib/live";
 import { connect, createNode, duplicate, patchNode, removeItems } from "../lib/model";
 import { cloneWithCapacity, edit, redo, remoteTouch, select, store, toast, undo, useApp, useScenario } from "../lib/store";
 import type { Edge, Graph, Issue, Node, NodeType, Scenario } from "../lib/types";
 import { SERIES } from "../charts/plot";
-import { Button, cx, Menu, type MenuEntry } from "../ui/controls";
+import { Button, cx, isTyping, Menu, type MenuEntry } from "../ui/controls";
 import { animateCamera, camera, fitTo, toWorld, zoomAt } from "./camera";
 import { bounds, dropTarget, hitTest, overlaps, rectOf, SIZES, snap, type Point } from "./geometry";
 import { conditionText, nodeSubtitle } from "./labels";
@@ -101,6 +101,7 @@ export function Studio() {
     };
   }, []);
 
+  const deadlock = useHud((s) => s.deadlock);
   useEffect(() => {
     const s = scene.current;
     if (!s) return;
@@ -109,6 +110,7 @@ export function Studio() {
     s.selectedEdges = new Set(selection.edges);
     s.heatMap = heatMap;
     s.issues = new Map();
+    for (const id of deadlock ?? []) s.issues.set(id, "error");
     for (const i of issues) if (i.node_id && s.issues.get(i.node_id) !== "error") s.issues.set(i.node_id, i.severity);
     s.text = {
       subtitle: (n) => nodeSubtitle(n, scenario, t),
@@ -116,7 +118,7 @@ export function Studio() {
       int: (v) => (v >= 10000 ? formatter().axis(v) : formatter().int(v)),
     };
     repaint.request();
-  }, [scenario, selection, issues, heatMap, prefs.lang, prefs.number_format, settings, t]);
+  }, [scenario, selection, issues, deadlock, heatMap, prefs.lang, prefs.number_format, settings, t]);
 
   useEffect(() => {
     if (scene.current) scene.current.palette = readPalette();
@@ -195,8 +197,6 @@ export function Studio() {
         if (canvas.current) canvas.current.style.cursor = "grab";
       } else if (key === "delete" || key === "backspace") remove();
       else if (key === "escape") select({ nodes: [], edges: [] });
-      else if (ctrl && key === "z") (e.shiftKey ? redo : undo)();
-      else if (ctrl && key === "y") redo();
       else if (ctrl && key === "d") duplicateSelection();
       else if (ctrl && key === "c") copySelection();
       else if (ctrl && key === "v") clipboard && copyOf(clipboard);
@@ -477,8 +477,6 @@ const activeLocked = () => {
   const { project } = store.get();
   return !!project?.scenarios.find((s) => s.id === project.active_scenario)?.locked;
 };
-const isTyping = (el: EventTarget | null) =>
-  el instanceof HTMLElement && (el.isContentEditable || el.tagName === "SELECT" || el.tagName === "TEXTAREA" || (el.tagName === "INPUT" && (el as HTMLInputElement).type === "text"));
 function mergeById<T extends { id: string }>(a: T[], b: T[]): T[] {
   const ids = new Set(a.map((x) => x.id));
   return [...a, ...b.filter((x) => !ids.has(x.id))];
@@ -509,11 +507,11 @@ function edgeLabel(e: Edge, from: Node | undefined, sc: Scenario | null): string
 
 function UndoButtons() {
   const t = useT();
-  const [canUndo, canRedo] = [useApp((s) => s.canUndo), useApp((s) => s.canRedo)];
+  const { undo: canUndo, redo: canRedo } = useApp((s) => s.status);
   return (
     <>
-      <Button icon="undo" kind="ghost" small title={`${t("action.undo")} (Ctrl+Z)`} disabled={!canUndo} onClick={undo} />
-      <Button icon="redo" kind="ghost" small title={`${t("action.redo")} (Ctrl+Y)`} disabled={!canRedo} onClick={redo} />
+      <Button icon="undo" kind="ghost" small title={`${t("action.undo")} (Ctrl+Z)`} disabled={!canUndo} onClick={() => void undo()} />
+      <Button icon="redo" kind="ghost" small title={`${t("action.redo")} (Ctrl+Y)`} disabled={!canRedo} onClick={() => void redo()} />
     </>
   );
 }
@@ -540,16 +538,27 @@ function Categories() {
 function Banner({ scenario, issues }: { scenario: Scenario | null; issues: Issue[] }) {
   const t = useT();
   const unstable = useHud((s) => s.unstable);
+  const locked = useHud((s) => s.deadlock);
+  const at = useHud((s) => (s.deadlock ? s.time : 0));
+  const f = useFormat();
   const reason = useApp((s) => s.liveError);
   const errors = issues.filter((i) => i.severity === "error");
   if (!scenario?.nodes.length) return null;
-  const text = unstable ? t("studio.unstable") : errors.length ? issueText(errors[0], scenario, t) : reason;
+  const names = locked?.map((id) => scenario.nodes.find((n) => n.id === id)?.name ?? id).join(", ");
+  const warning = issues.find((i) => i.code.startsWith("overload") || i.code === "deadlock_risk");
+  const text = locked
+    ? t("studio.deadlock", { nodes: names ?? "", time: f.dur(at) })
+    : unstable
+      ? t("studio.unstable")
+      : errors.length
+        ? issueText(errors[0], scenario, t)
+        : (reason ?? (warning && issueText(warning, scenario, t)));
   if (!text) return null;
-  const target = errors[0]?.node_id;
+  const target = locked?.[0] ?? (errors[0] ?? warning)?.node_id;
   return (
     <button
       type="button"
-      className={cx("canvas-banner acrylic", unstable ? "bad" : "warn")}
+      className={cx("canvas-banner acrylic", unstable || locked ? "bad" : "warn")}
       onClick={() => target && select({ nodes: [target], edges: [] })}
     >
       {text}

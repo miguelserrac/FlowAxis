@@ -54,8 +54,11 @@ pub struct Candidate {
     pub pareto_wait: bool,
     /// Not dominated in cost and percentage outside the SLA.
     pub pareto_sla: bool,
-    /// Meets the budget and SLA restrictions.
+    /// Meets every restriction and all its replications could finish.
     pub feasible: bool,
+    /// Replications stopped by a circular wait or by unlimited growth.
+    #[serde(default)]
+    pub failed_replications: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -117,22 +120,25 @@ impl Search<'_> {
         let operating = mean("operating_cost_per_hour").unwrap_or(0.0);
         let cost = if self.cost_is_capacity { units } else { operating };
         let out = mean("out_of_sla_pct");
-        let feasible = self.req.max_budget.is_none_or(|b| cost <= b + 1e-9)
+        let failed = reps.iter().filter(|r| r.unstable || r.deadlock.is_some()).count() as u32;
+        let feasible = failed == 0
+            && self.req.max_budget.is_none_or(|b| cost <= b + 1e-9)
             && (!self.sla_bound
                 || out.is_some_and(|o| 100.0 - o >= self.req.min_sla_pct.unwrap_or(95.0) - 1e-9));
         let c = Candidate {
             values: self.req.variables.iter().zip(v).map(|(a, x)| (a.node_id.clone(), *x)).collect(),
             cost_per_hour: cost,
             total_cost_per_hour: mean("total_cost_per_hour").unwrap_or(0.0),
-            // No completed entity at all: the configuration does not work.
-            wait_mean: mean("wait_mean").unwrap_or(self.req.run.horizon_sec),
-            wait_p95: mean("wait_p95").unwrap_or(self.req.run.horizon_sec),
-            out_of_sla_pct: out,
+            // A network that stops, or that completes nothing, does not work.
+            wait_mean: mean("wait_mean").filter(|_| failed == 0).unwrap_or(self.req.run.horizon_sec),
+            wait_p95: mean("wait_p95").filter(|_| failed == 0).unwrap_or(self.req.run.horizon_sec),
+            out_of_sla_pct: out.map(|o| if failed == 0 { o } else { 100.0 }),
             abandon_pct: mean("abandon_pct").unwrap_or(0.0),
             throughput_per_hour: mean("throughput_per_hour").unwrap_or(0.0),
             pareto_wait: false,
             pareto_sla: false,
             feasible,
+            failed_replications: failed,
         };
         self.seen.insert(v.to_vec(), c.clone());
         Ok(c)
@@ -308,6 +314,9 @@ pub fn optimize(sc: &Scenario, calendar: &Calendar, req: &OptimizeRequest, ctl: 
     all.sort_by(|a, b| a.1.cost_per_hour.total_cmp(&b.1.cost_per_hour).then(a.1.wait_p95.total_cmp(&b.1.wait_p95)).then(a.0.cmp(&b.0)));
     let snapshot: Vec<Candidate> = all.iter().map(|a| a.1.clone()).collect();
     for (_, c) in &mut all {
+        if c.failed_replications > 0 {
+            continue;
+        }
         c.pareto_wait = !snapshot.iter().any(|o| dominates(o, c, |x| x.wait_p95));
         c.pareto_sla = c.out_of_sla_pct.is_some() && !snapshot.iter().any(|o| dominates(o, c, sla_metric));
     }

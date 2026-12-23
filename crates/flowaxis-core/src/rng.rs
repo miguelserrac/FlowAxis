@@ -4,6 +4,12 @@
 //! generator. Streams are keyed by the *identifier* of the node, not by its
 //! position, so two scenarios that share a node also share its random numbers
 //! (common random numbers) even when other nodes were added or removed.
+//!
+//! What happens to an entity (services, setups, patience, routing) does not
+//! come from the stream of the node, which would depend on the order in which
+//! entities reach it, but from a generator derived from the entity itself: its
+//! source, its arrival number, the block and the visit. The same entity
+//! therefore gets the same draws in every scenario.
 
 use rand_core::{Rng as _, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
@@ -11,12 +17,21 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 /// Purpose of a substream inside a node.
 #[derive(Clone, Copy)]
 pub enum Lane {
-    /// Arrivals, services or routing decisions.
+    /// Arrival times.
     Main = 1,
-    /// Entity classes and attributes, setup times.
+    /// Entity classes and attributes.
     Aux = 2,
-    /// Failures and repairs, patience.
+    /// Failures and repairs of one channel.
     Chaos = 3,
+}
+
+/// Purpose of a draw that belongs to an entity.
+#[derive(Clone, Copy)]
+pub enum Draw {
+    Service = 11,
+    Setup = 12,
+    Patience = 13,
+    Route = 14,
 }
 
 fn mix(mut z: u64) -> u64 {
@@ -31,6 +46,11 @@ pub fn hash_id(id: &str) -> u64 {
     id.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 
+/// Identity of an entity for random draws: source and arrival number.
+pub fn entity_key(master: u64, replica: u32, source_key: u64, arrival: u32) -> u64 {
+    mix(mix(mix(master ^ 0x51_7cc1_b727_220a) ^ u64::from(replica)).wrapping_add(source_key)).wrapping_add(u64::from(arrival))
+}
+
 #[derive(Clone, Debug)]
 pub struct Stream(Xoshiro256PlusPlus);
 
@@ -38,6 +58,12 @@ impl Stream {
     pub fn new(master: u64, replica: u32, node_key: u64, lane: Lane) -> Self {
         let seed = mix(mix(mix(master) ^ u64::from(replica)).wrapping_add(node_key) ^ ((lane as u64) << 56));
         Self(Xoshiro256PlusPlus::seed_from_u64(seed))
+    }
+    /// Generator of one draw of an entity at a node, on its `visit`-th visit.
+    #[inline]
+    pub fn draw(entity: u64, node_key: u64, visit: u32, what: Draw) -> Self {
+        let place = node_key ^ (u64::from(visit) << 8) ^ ((what as u64) << 56);
+        Self(Xoshiro256PlusPlus::seed_from_u64(mix(mix(entity) ^ place)))
     }
     /// Uniform draw in the open interval (0, 1).
     #[inline]

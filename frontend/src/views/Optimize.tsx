@@ -25,7 +25,7 @@ export function Optimize() {
 function Study({ scenario }: { scenario: Scenario }) {
   const t = useT();
   const settings = useSettings();
-  const all = useApp((s) => s.optimization);
+  const saved = useApp((s) => s.project?.studies.optimization);
   const [ranges, setRanges] = useState<Record<string, Range>>({});
   const [budget, setBudget] = useState<number>();
   const [target, setTarget] = useState<number>();
@@ -42,7 +42,7 @@ function Study({ scenario }: { scenario: Scenario }) {
   const combinations = chosen.reduce((a, v) => a * (v.r.max - v.r.min + 1), chosen.length ? 1 : 0);
   if (!settings) return null;
   const set = (id: string, r: Range) => setRanges({ ...ranges, [id]: r });
-  const result = all?.scenario_id === scenario.id ? all : null;
+  const result = saved?.result.scenario_id === scenario.id ? saved.result : null;
   return (
     <div className="view">
       <RunConfigBar
@@ -103,7 +103,7 @@ function Study({ scenario }: { scenario: Scenario }) {
           <p className="note padded">{t(combinations > limit ? "optimize.guided" : "optimize.exhaustive", { n: combinations })}</p>
         </aside>
         {result?.candidates.length ? (
-          <Results key={result.evaluations + result.elapsed_ms} result={result} scenario={scenario} />
+          <Results key={saved?.at} result={result} scenario={scenario} stale={!!saved?.stale} />
         ) : (
           <Empty icon="optimize" title={t("optimize.empty")}>
             <p>{t("optimize.empty_text")}</p>
@@ -114,7 +114,7 @@ function Study({ scenario }: { scenario: Scenario }) {
   );
 }
 
-function Results({ result, scenario }: { result: OptimizeResult; scenario: Scenario }) {
+function Results({ result, scenario, stale }: { result: OptimizeResult; scenario: Scenario; stale: boolean }) {
   const t = useT();
   const f = useFormat();
   const hasSla = result.candidates.some((c) => c.out_of_sla_pct !== undefined);
@@ -131,6 +131,7 @@ function Results({ result, scenario }: { result: OptimizeResult; scenario: Scena
   const pick = selected !== null ? result.candidates[selected] : undefined;
   return (
     <div className="stack">
+      {stale && <p className="note warn">{t("optimize.stale")}</p>}
       <ChartCard
         title={t("optimize.pareto")}
         subtitle={t("optimize.pareto_text", { n: result.evaluations, sec: f.num(result.elapsed_ms / 1000, 1) })}
@@ -164,7 +165,7 @@ function Results({ result, scenario }: { result: OptimizeResult; scenario: Scena
           <header>
             <div>
               <h3>{selected === result.recommended ? t("optimize.recommended") : selected === result.current ? t("optimize.current") : t("optimize.selected")}</h3>
-              {!pick.feasible && <p>{t("optimize.infeasible")}</p>}
+              {!pick.feasible && <p>{pick.failed_replications ? t("optimize.failed", { n: pick.failed_replications }) : t("optimize.infeasible")}</p>}
             </div>
             <Button
               icon="save"
