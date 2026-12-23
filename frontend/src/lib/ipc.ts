@@ -6,7 +6,7 @@ export const ipc = {
   state: () => invoke<T.AppState>("get_state"),
   project: () => invoke<T.ProjectView>("get_project"),
   updateScenario: (id: string, g: T.Graph, merge?: string) =>
-    invoke<T.DocumentStatus>("update_scenario", { id, nodes: g.nodes, edges: g.edges, schedules: g.schedules, merge }),
+    invoke<T.DocumentStatus>("update_scenario", { id, nodes: g.nodes, edges: g.edges, schedules: g.schedules, notes: g.notes, merge }),
   selectScenario: (id: string) => invoke<void>("select_scenario", { id }),
   cloneScenario: (id: string, name?: string) => invoke<string>("clone_scenario", { id, name }),
   cloneWithCapacity: (id: string, values: [string, number][], name: string, optimizer: boolean) =>
@@ -33,7 +33,7 @@ export const ipc = {
   checkTheory: (id: string) => invoke<T.TheoryCheck>("check_theory", { id }),
   summary: (id: string, lang: "es" | "en") => invoke<T.Finding[]>("summary", { id, lang }),
   cancelJob: () => invoke<void>("cancel_job"),
-  live: (action: "play" | "pause" | "step" | "reset" | { speed: number }) => invoke<void>("live_control", { action }),
+  live: (action: "play" | "pause" | "step" | "reset" | { speed: number } | { until: number } | { follow: number | null }) => invoke<void>("live_control", { action }),
   library: () => invoke<T.Library>("library"),
   newProject: (template: string, own: boolean) => invoke<T.ProjectView>("new_project", { template, own }),
   open: (path: string | undefined, ignoreRecovery: boolean) => invoke<T.OpenOutcome>("open_project", { path, ignoreRecovery }),

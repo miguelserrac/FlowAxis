@@ -123,6 +123,16 @@ export function clockText(sec: number, cal: Calendar, lang: Lang): string {
   return cal.enabled ? `${label} · ${d[`day.${Math.floor(at / 86400) % 7}` as "day.0"]} ${time}` : `${label} · ${time}`;
 }
 
+/** Simulated instant of a day (the first is 1) and a time of day. */
+export function instantOf(day: number, hour: number, cal: Calendar): number {
+  return Math.max(0, (day - 1) * 86400 + hour * 3600 - (cal.enabled ? cal.start_hour * 3600 : 0));
+}
+/** Day and time of day of an instant: the inverse of `instantOf`. */
+export function dayAndHour(sec: number, cal: Calendar): [day: number, hour: number] {
+  const at = sec + (cal.enabled ? cal.start_hour * 3600 : 0);
+  return [Math.floor(at / 86400) + 1, (at % 86400) / 3600];
+}
+
 /** Parses user input in either decimal convention. */
 export function parseNumber(text: string): number | null {
   let s = text.trim().replace(/[\s  ]/g, "").replace("−", "-");

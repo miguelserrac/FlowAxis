@@ -58,7 +58,7 @@ pub struct Entry {
 
 /// Same content, ignoring results.
 fn same(a: &Scenario, b: &Scenario) -> bool {
-    a.name == b.name && a.locked == b.locked && a.origin == b.origin && a.nodes == b.nodes && a.edges == b.edges && a.schedules == b.schedules
+    a.name == b.name && a.locked == b.locked && a.origin == b.origin && a.nodes == b.nodes && a.edges == b.edges && a.schedules == b.schedules && a.notes == b.notes
 }
 
 impl Entry {

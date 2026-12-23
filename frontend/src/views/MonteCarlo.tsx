@@ -7,6 +7,7 @@ import { runMonteCarlo, select, selectScenario, setView, useApp, useScenario, us
 import type { Band, Bottleneck, Estimate, KpiName, MonteCarloResult, RunWarning, Scenario } from "../lib/types";
 import { clonePlusOne } from "../studio/actions";
 import { Button, cx, Empty, Field, Segmented, Select } from "../ui/controls";
+import { Explain, kpiHelp } from "../ui/Explain";
 import { Icon } from "../ui/icons";
 import { BlocksOverTime, Periods, Summary, WeekWaits } from "./Evolution";
 import { RunConfigBar } from "./RunConfigBar";
@@ -195,7 +196,9 @@ function Results({ result: r, scenario }: { result: MonteCarloResult; scenario: 
                 return (
                   e && (
                     <tr key={k}>
-                      <td>{t(`kpi.${k}`)}</td>
+                      <td>
+                        <Explain text={kpiHelp(k, t)}>{t(`kpi.${k}`)}</Explain>
+                      </td>
                       {[e.mean, e.ci_low, e.ci_high, e.std_dev, e.min, e.max].map((v, i) => (
                         <td key={i}>{kpiText(k, v, f)}</td>
                       ))}
@@ -261,7 +264,9 @@ function KpiCard({ name, value }: { name: KpiName; value?: Estimate }) {
   const f = useFormat();
   return (
     <div className={cx("kpi", !value && "none")}>
-      <span>{t(`kpi.${name}`)}</span>
+      <span>
+        <Explain text={kpiHelp(name, t)}>{t(`kpi.${name}`)}</Explain>
+      </span>
       <b>{kpiText(name, value?.mean, f)}</b>
       <small>{value && value.n > 1 ? `${t("mc.ci")} ${kpiText(name, value.ci_low, f)} – ${kpiText(name, value.ci_high, f)}` : t(value ? "mc.no_ci" : "mc.not_applicable")}</small>
     </div>
@@ -289,12 +294,22 @@ function Bottlenecks({ result, scenario }: { result: MonteCarloResult; scenario:
           <thead>
             <tr>
               <th>{t("bottleneck.station")}</th>
-              <th>{t("bottleneck.score")}</th>
+              <th>
+                <Explain text={t("help.score")}>{t("bottleneck.score")}</Explain>
+              </th>
               <th>{t("bottleneck.level")}</th>
-              <th>ρ</th>
-              <th title={t("bottleneck.growth_hint")}>{t("bottleneck.growth")}</th>
-              <th title={t("bottleneck.wait_hint")}>{t("bottleneck.wait_share")}</th>
-              <th>{t("bottleneck.blocking")}</th>
+              <th>
+                <Explain text={t("help.utilization")}>ρ</Explain>
+              </th>
+              <th>
+                <Explain text={t("help.growth")}>{t("bottleneck.growth")}</Explain>
+              </th>
+              <th>
+                <Explain text={t("help.wait_share")}>{t("bottleneck.wait_share")}</Explain>
+              </th>
+              <th>
+                <Explain text={t("help.blocking")}>{t("bottleneck.blocking")}</Explain>
+              </th>
               <th>{t("bottleneck.cause")}</th>
               <th />
             </tr>

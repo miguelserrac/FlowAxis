@@ -1,6 +1,6 @@
 //! Parallel, deterministic Monte Carlo runs with constant memory per replica.
 
-use crate::bottleneck::{diagnose, Bottleneck};
+use crate::bottleneck::{diagnose, drains, Bottleneck};
 use crate::compile::{CKind, CompiledModel};
 use crate::engine::{Deadlock, Engine, EngineOptions, NodeAcc, WaitMap, C};
 use crate::model::*;
@@ -733,7 +733,7 @@ fn aggregate(
         })
         .collect();
     let deadlock = deadlocks(sc, reps);
-    let warnings = warnings(sc, cfg, reps, &kpis, &nodes, deadlock.as_ref());
+    let warnings = warnings(sc, m, cfg, reps, &kpis, &nodes, deadlock.as_ref());
     let sla = sc
         .nodes
         .iter()
@@ -783,9 +783,12 @@ fn deadlocks(sc: &Scenario, reps: &[Replica]) -> Option<DeadlockReport> {
 
 /// Entities that must accumulate during the run before talking about growth.
 const GROWTH_MIN: f64 = 3.0;
+/// Occupancy below which a block still keeps up with what arrives.
+const SATURATED: f64 = 0.9;
 
 fn warnings(
     sc: &Scenario,
+    m: &CompiledModel,
     cfg: &RunConfig,
     reps: &[Replica],
     kpis: &BTreeMap<String, Estimate>,
@@ -807,7 +810,15 @@ fn warnings(
     for (i, n) in sc.nodes.iter().enumerate() {
         let g = estimate(reps.iter().filter(|r| r.deadlock.is_none()).map(|r| r.nodes[i].plain[8]));
         let gained = g.mean * hours;
-        if g.n > 0 && g.ci_low > 0.0 && gained >= GROWTH_MIN && gained > 1.2 * nodes[i].waiting.mean {
+        // Only a saturated block can make its line grow forever. The peaks of
+        // the week can also leave more entities at the end than at the start.
+        let busy = match n.kind {
+            NodeKind::Server(_) | NodeKind::ResourcePool(_) => vec![i],
+            NodeKind::Queue(_) => drains(m, sc, i as u32),
+            _ => Vec::new(),
+        };
+        let spare = !busy.is_empty() && busy.iter().all(|d| nodes[*d].occupancy.mean < SATURATED);
+        if !spare && g.n > 0 && g.ci_low > 0.0 && gained >= GROWTH_MIN && gained > 1.2 * nodes[i].waiting.mean {
             warn(WarningCode::SustainedGrowth, Some(&n.id), g.mean);
         }
     }

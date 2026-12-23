@@ -41,6 +41,10 @@ pub struct Preferences {
     /// `home` shows the start screen; `last` opens the latest project.
     pub startup: String,
     pub minimap: bool,
+    /// Evolution of each block drawn behind its figures.
+    pub sparklines: bool,
+    /// The tour of the first project was seen or skipped.
+    pub tour_done: bool,
 }
 
 impl Default for Preferences {
@@ -58,6 +62,8 @@ impl Default for Preferences {
             right_width: 290,
             startup: "home".into(),
             minimap: true,
+            sparklines: true,
+            tour_done: false,
         }
     }
 }

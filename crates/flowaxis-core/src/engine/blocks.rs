@@ -298,6 +298,7 @@ impl Engine {
             return;
         }
         let carrier = self.ents.remove(ent as usize);
+        self.trace_exit(carrier.id);
         self.carriers -= 1;
         let mut x = *carrier.extra.unwrap_or_default();
         // The first member keeps what the group had taken.
@@ -396,6 +397,7 @@ impl Engine {
     pub(super) fn take_out(&mut self, ent: u32) -> SmallVec<[Entity; 1]> {
         let mut out = SmallVec::new();
         let mut e = self.ents.remove(ent as usize);
+        self.trace_exit(e.id);
         let Some(x) = e.extra.take() else {
             out.push(e);
             return out;

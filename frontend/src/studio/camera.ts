@@ -13,13 +13,20 @@ export const camera = {
   height: 0,
   /** Fit the whole diagram on the next repaint. */
   fit: true,
+  /** Everything must fit, even if the names become too small to read. */
+  whole: false,
   /** The view still shows the fitted diagram: window changes keep it so. */
   fitted: false,
 };
 export const MIN_ZOOM = 0.2;
 export const MAX_ZOOM = 2.5;
+/** Smallest zoom at which the names of the blocks can be read. */
+const READABLE = 0.46;
 
 export const toWorld = (p: Point): Point => ({ x: p.x / camera.zoom + camera.x, y: p.y / camera.zoom + camera.y });
+
+/** The part of the diagram on screen. */
+export const viewport = (): Rect => ({ x: camera.x, y: camera.y, w: camera.width / camera.zoom, h: camera.height / camera.zoom });
 
 export function zoomAt(at: Point, factor: number) {
   camera.fitted = false;
@@ -54,6 +61,13 @@ export function fitTo(r: Rect | null) {
   camera.zoom = Math.min(1.25, Math.max(MIN_ZOOM, Math.min((camera.width - 2 * pad) / r.w, (h - 2 * pad) / r.h)));
   camera.x = r.x + r.w / 2 - camera.width / 2 / camera.zoom;
   camera.y = r.y + r.h / 2 - h / 2 / camera.zoom;
+  if (camera.whole || camera.zoom >= READABLE) return;
+  // A long diagram opens at its start; the map shows the rest.
+  camera.fitted = false;
+  camera.zoom = READABLE;
+  camera.x = r.x - pad / camera.zoom;
+  const tall = r.h * camera.zoom + 2 * pad > h;
+  camera.y = tall ? r.y - pad / camera.zoom : r.y + r.h / 2 - h / 2 / camera.zoom;
 }
 /** Moves the view so that a block is in the middle, at a readable size. */
 export function centerOn(r: Rect) {

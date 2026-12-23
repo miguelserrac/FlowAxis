@@ -152,12 +152,13 @@ export function patchNode(g: Graph, id: string, f: (n: Node) => Node): Graph {
 export function patchEdge(g: Graph, id: string, f: (e: Edge) => Edge): Graph {
   return { ...g, edges: g.edges.map((e) => (e.id === id ? f(e) : e)) };
 }
-export function removeItems(g: Graph, nodes: string[], edges: string[]): Graph {
+export function removeItems(g: Graph, nodes: string[], edges: string[], notes: string[] = []): Graph {
   const n = new Set(nodes);
   const e = new Set(edges);
   return {
     ...g,
     nodes: g.nodes.filter((x) => !n.has(x.id)),
+    notes: g.notes.filter((x) => !notes.includes(x.id)),
     edges: g.edges.filter((x) => !e.has(x.id) && !n.has(x.from) && !n.has(x.to)),
   };
 }
@@ -187,7 +188,7 @@ function relink(n: Node, map: Map<string, string>): Node {
   }
 }
 
-export function duplicate(g: Graph, ids: string[]): { graph: Graph; created: string[] } {
+export function duplicate(g: Graph, ids: string[], noteIds: string[] = []): { graph: Graph; created: string[]; notes: string[] } {
   const map = new Map<string, string>();
   const nodes = [...g.nodes];
   for (const id of ids) {
@@ -211,7 +212,10 @@ export function duplicate(g: Graph, ids: string[]): { graph: Graph; created: str
     const to = map.get(e.to);
     if (from && to) edges.push({ ...structuredClone(e), id: freshId("edge", edges.map((x) => x.id)), from, to });
   }
-  return { graph: { ...g, nodes: relinked, edges }, created: [...map.values()] };
+  const notes = [...g.notes];
+  const copied = g.notes.filter((n) => noteIds.includes(n.id));
+  for (const n of copied) notes.push({ ...n, id: freshId(n.kind, notes.map((x) => x.id)), x: n.x + 32, y: n.y + 32 });
+  return { graph: { ...g, nodes: relinked, edges, notes }, created: [...map.values()], notes: notes.slice(g.notes.length).map((n) => n.id) };
 }
 
 /** Drops references to nodes and schedules that no longer exist. */

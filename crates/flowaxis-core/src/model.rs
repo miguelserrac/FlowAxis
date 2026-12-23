@@ -232,6 +232,35 @@ pub enum ScenarioOrigin {
     Optimizer,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AnnotationKind {
+    /// Titled area drawn behind the blocks that it surrounds.
+    #[default]
+    Frame,
+    /// Free text.
+    Note,
+}
+
+/// Frame or note that organises the diagram. It never affects the simulation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Annotation {
+    pub id: String,
+    #[serde(default)]
+    pub kind: AnnotationKind,
+    /// Top left corner. A block takes 162 × 72 from its own.
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    /// Title of a frame or content of a note.
+    #[serde(default)]
+    pub text: String,
+    /// Zero is neutral; 1 to 6 are the colors of the interface.
+    #[serde(default)]
+    pub color: u8,
+}
+
 /// One variant of the operation: a graph plus its weekly schedules.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Scenario {
@@ -248,6 +277,9 @@ pub struct Scenario {
     pub edges: Vec<Edge>,
     #[serde(default)]
     pub schedules: Vec<Schedule>,
+    /// Frames and notes of the diagram.
+    #[serde(default)]
+    pub notes: Vec<Annotation>,
     /// Aggregated summary of the latest Monte Carlo run (never raw traces).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
@@ -268,6 +300,7 @@ impl Scenario {
             nodes: Vec::new(),
             edges: Vec::new(),
             schedules: Vec::new(),
+            notes: Vec::new(),
             last_result: None,
             result_stale: false,
         }

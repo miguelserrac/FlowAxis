@@ -33,7 +33,7 @@ const log: ArrivalLog = {
   issues: { list: [], total: 0 },
   problem: null,
 };
-const empty: Graph = { nodes: [], edges: [], schedules: [] };
+const empty: Graph = { nodes: [], edges: [], schedules: [], notes: [] };
 const withSource = (): Graph => ({ ...empty, nodes: [createNode(empty, "source", "Entrada", 0, 0)] });
 
 describe("columns of a file", () => {

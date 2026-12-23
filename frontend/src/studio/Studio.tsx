@@ -2,23 +2,30 @@ import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as
 import { useT, type Key } from "../lib/i18n";
 import { formatter, useFormat } from "../lib/format";
 import { live, repaint, useHud } from "../lib/live";
-import { connect, createNode, hasUnits, NODE_TYPES } from "../lib/model";
-import { edit, redo, remoteTouch, select, store, undo, useApp, useScenario } from "../lib/store";
-import type { Edge, Issue, Node, NodeType, Scenario } from "../lib/types";
+import { connect, createNode, hasUnits, NODE_GROUPS } from "../lib/model";
+import { edit, redo, remoteTouch, select, store, undo, useApp, useScenario, type Selection } from "../lib/store";
+import type { Edge, Issue, Node, Scenario } from "../lib/types";
 import { SERIES } from "../charts/plot";
 import { Button, cx, isTyping, Menu, type MenuEntry } from "../ui/controls";
-import { arrange, canPaste, clonePlusOne, duplicateSelection, fit, move, paste, removeSelection, zoomBy } from "./actions";
+import { alignSelection, arrange, canPaste, clonePlusOne, distributeSelection, duplicateSelection, editNote, fit, followEntity, frameSelection, movable, move, paste, removeSelection, resizeNote, sizeOf, zoomBy } from "./actions";
 import { animateCamera, camera, fitTo, toWorld, zoomAt } from "./camera";
-import { bounds, dropTarget, hitTest, overlaps, rectOf, SIZE, snap, type Point } from "./geometry";
+import { bounds, dropTarget, hitTest, overlaps, rectOf, SIZE, snap, type Point, type Rect } from "./geometry";
 import { conditionText, nodeSubtitle } from "./labels";
-import { palettePick } from "./palette";
+import { FollowCard } from "./Follow";
+import { Minimap, minimap } from "./Minimap";
+import { ALIGNMENTS, corners, createNote, guides, NOTE_SIZE, noteRect, resized, within, type Corner } from "./organize";
+import { palettePick, type Item } from "./palette";
 import { draw, readPalette, type Scene } from "./render";
 
 type Gesture =
   | { type: "pan"; x: number; y: number; cx: number; cy: number }
-  | { type: "move"; start: Point; ids: Set<string>; anchor: Node; moved: boolean; toggle: string | null }
+  | { type: "move"; start: Point; ids: Set<string>; anchor: Rect; box: Rect; moved: boolean; toggle: { kind: "nodes" | "notes"; id: string } | null; entity: number | null }
+  | { type: "resize"; id: string; corner: Corner; rect: Rect }
   | { type: "link"; from: string }
-  | { type: "marquee"; start: Point; base: Set<string> };
+  | { type: "marquee"; start: Point; base: Selection };
+
+const sizeOfItem = (type: Item) => (type === "frame" || type === "note" ? NOTE_SIZE[type] : SIZE);
+const CURSOR: Record<Corner, string> = { nw: "nwse-resize", se: "nwse-resize", ne: "nesw-resize", sw: "nesw-resize" };
 
 export function Studio() {
   const t = useT();
@@ -41,9 +48,13 @@ export function Studio() {
       scenario: null,
       selectedNodes: new Set(),
       selectedEdges: new Set(),
+      selectedNotes: new Set(),
       hover: null,
       issues: new Map(),
       heatMap: false,
+      sparklines: true,
+      guides: [],
+      resize: null,
       drag: null,
       link: null,
       marquee: null,
@@ -52,6 +63,7 @@ export function Studio() {
       palette: readPalette(),
       text: { subtitle: () => "", edge: () => "", int: String },
       curves: new Map(),
+      entities: [],
     };
   }
 
@@ -67,10 +79,11 @@ export function Studio() {
       if (!s || !camera.width) return;
       if (camera.fit && s.scenario) {
         camera.fit = false;
-        fitTo(bounds(s.scenario.nodes));
+        fitTo(bounds(s.scenario.nodes, s.scenario.notes));
       }
       const zooming = animateCamera();
       const more = draw(c, s, devicePixelRatio, now);
+      minimap.draw(s);
       const z = Math.round(camera.zoom * 100);
       if (z !== shownZoom && !zooming) setZoom((shownZoom = z));
       if (zooming || more) request();
@@ -106,7 +119,9 @@ export function Studio() {
     s.scenario = scenario;
     s.selectedNodes = new Set(selection.nodes);
     s.selectedEdges = new Set(selection.edges);
+    s.selectedNotes = new Set(selection.notes);
     s.heatMap = heatMap;
+    s.sparklines = prefs.sparklines;
     s.issues = new Map();
     for (const id of deadlock ?? []) s.issues.set(id, "error");
     for (const i of issues) if (i.node_id && s.issues.get(i.node_id) !== "error") s.issues.set(i.node_id, i.severity);
@@ -116,7 +131,7 @@ export function Studio() {
       int: (v) => (v >= 10000 ? formatter().axis(v) : formatter().int(v)),
     };
     repaint.request();
-  }, [scenario, selection, issues, deadlock, heatMap, prefs.lang, prefs.number_format, settings, t]);
+  }, [scenario, selection, issues, deadlock, heatMap, prefs.lang, prefs.number_format, prefs.sparklines, settings, t]);
 
   useEffect(() => {
     if (scene.current) scene.current.palette = readPalette();
@@ -124,11 +139,23 @@ export function Studio() {
   }, [prefs.theme, prefs.accent]);
 
   const add = useCallback(
-    (type: NodeType, at: Point) => {
-      const [w, h] = SIZE;
+    (type: Item, at: Point) => {
+      const [w, h] = sizeOfItem(type);
+      const [x, y] = [snap(at.x - w / 2), snap(at.y - h / 2)];
       let id = "";
+      if (type === "frame" || type === "note") {
+        edit(
+          (g) => {
+            const n = createNote(g, type, t(`note.new_${type}`), x, y);
+            id = n.id;
+            return { ...g, notes: [...g.notes, n] };
+          },
+          { layout: true, after: () => editNote(id) },
+        );
+        return;
+      }
       edit((g) => {
-        const n = createNode(g, type, t(`node.${type}`), snap(at.x - w / 2), snap(at.y - h / 2));
+        const n = createNode(g, type, t(`node.${type}`), x, y);
         id = n.id;
         return { ...g, nodes: [...g.nodes, n] };
       });
@@ -145,10 +172,11 @@ export function Studio() {
         space.current = true;
         if (canvas.current) canvas.current.style.cursor = "grab";
       } else if (key === "escape") select({ nodes: [], edges: [] });
-      else if (key.startsWith("arrow") && !e.ctrlKey && !e.altKey && store.get().selection.nodes.length) {
+      else if (key.startsWith("arrow") && !e.ctrlKey && !e.altKey && sizeOf(store.get().selection) > store.get().selection.edges.length) {
         const d = e.shiftKey ? 50 : 10;
         const [dx, dy] = key === "arrowleft" ? [-d, 0] : key === "arrowright" ? [d, 0] : key === "arrowup" ? [0, -d] : [0, d];
-        move(new Set(store.get().selection.nodes), dx, dy, "nudge");
+        const sc = scene.current?.scenario;
+        if (sc) move(movable(sc, store.get().selection), dx, dy, "nudge");
       } else return;
       e.preventDefault();
     };
@@ -196,7 +224,7 @@ export function Studio() {
       if (!s) return;
       const p = local(e);
       const over = p.x >= 0 && p.y >= 0 && p.x <= camera.width && p.y <= camera.height;
-      const [w, h] = SIZE;
+      const [w, h] = sizeOfItem(type);
       const at = toWorld(p);
       s.ghost = over ? { rect: { x: snap(at.x - w / 2), y: snap(at.y - h / 2), w, h }, label: t(`node.${type}`) } : null;
       repaint.request();
@@ -212,7 +240,7 @@ export function Studio() {
       // Without dragging, the block goes to a free spot near the center.
       const sc = scene.current?.scenario;
       const c = toWorld({ x: camera.width / 2, y: camera.height / 2 });
-      const [w, h] = SIZE;
+      const [w, h] = sizeOfItem(type);
       let y = c.y;
       const busy = () => sc?.nodes.some((n) => overlaps(rectOf(n), { x: c.x - w / 2 - 10, y: y - h / 2 - 10, w: w + 20, h: h + 20 }));
       for (let i = 0; i < 40 && busy(); i++) y += 30;
@@ -237,28 +265,43 @@ export function Studio() {
       gesture.current = { type: "pan", x: p.x, y: p.y, cx: camera.x, cy: camera.y };
       e.currentTarget.style.cursor = "grabbing";
     } else if (e.button === 0) {
+      const corner = cornerAt(s, w);
+      if (corner) {
+        gesture.current = { type: "resize", ...corner };
+        e.currentTarget.setPointerCapture(e.pointerId);
+        return;
+      }
       const hit = hitTest(sc, s.curves, w, camera.zoom);
+      const entity = entityAt(s, w);
       const add = e.shiftKey || e.ctrlKey || e.metaKey;
       const { selection } = store.get();
+      if (entity !== null && hit?.type !== "port" && hit?.type !== "node") {
+        followEntity(entity);
+        return;
+      }
       if (hit?.type === "port") {
         gesture.current = { type: "link", from: hit.id };
         s.link = { from: hit.id, to: w, target: null };
-      } else if (hit?.type === "node") {
-        const has = selection.nodes.includes(hit.id);
-        let ids = selection.nodes;
+      } else if (hit?.type === "node" || hit?.type === "note") {
+        const kind = hit.type === "node" ? "nodes" : "notes";
+        const has = !!selection[kind]?.includes(hit.id);
         if (!has) {
-          ids = add ? [...ids, hit.id] : [hit.id];
-          select({ nodes: ids, edges: add ? selection.edges : [] });
+          const base: Selection = add ? selection : { nodes: [], edges: [] };
+          select({ ...base, [kind]: [...(base[kind] ?? []), hit.id] });
         }
-        const anchor = sc.nodes.find((n) => n.id === hit.id);
-        if (anchor) gesture.current = { type: "move", start: w, ids: new Set(ids), anchor, moved: false, toggle: has ? hit.id : null };
+        const ids = movable(sc, store.get().selection);
+        const n = sc.nodes.find((n) => n.id === hit.id);
+        const note = sc.notes.find((n) => n.id === hit.id);
+        const anchor = kind === "nodes" ? n && rectOf(n) : note && noteRect(note);
+        const box = bounds(sc.nodes.filter((n) => ids.has(n.id)), sc.notes.filter((n) => ids.has(n.id)));
+        if (anchor && box) gesture.current = { type: "move", start: w, ids, anchor, box, moved: false, toggle: has ? { kind, id: hit.id } : null, entity: add ? null : entity };
       } else if (hit?.type === "edge") {
         const has = selection.edges.includes(hit.id);
-        select(add ? { nodes: selection.nodes, edges: has ? selection.edges.filter((x) => x !== hit.id) : [...selection.edges, hit.id] } : { nodes: [], edges: [hit.id] });
+        select(add ? { ...selection, edges: has ? selection.edges.filter((x) => x !== hit.id) : [...selection.edges, hit.id] } : { nodes: [], edges: [hit.id] });
         return;
       } else {
         if (!add) select({ nodes: [], edges: [] });
-        gesture.current = { type: "marquee", start: w, base: new Set(add ? selection.nodes : []) };
+        gesture.current = { type: "marquee", start: w, base: add ? selection : { nodes: [], edges: [] } };
       }
     } else return;
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -274,10 +317,13 @@ export function Studio() {
     const g = gesture.current;
     if (!g) {
       const hit = hitTest(sc, s.curves, w, camera.zoom);
-      const hover = hit ? (hit.type === "port" ? `port:${hit.id}` : hit.id) : null;
+      const corner = cornerAt(s, w);
+      const entity = entityAt(s, w);
+      const hover = corner ? `corner:${corner.corner}` : hit?.type === "port" ? `port:${hit.id}` : entity !== null ? `entity:${entity}` : (hit?.id ?? null);
       if (hover !== s.hover) {
         s.hover = hover;
-        if (!space.current) e.currentTarget.style.cursor = !hit ? "" : hit.type === "port" ? "crosshair" : "pointer";
+        if (!space.current) e.currentTarget.style.cursor = corner ? CURSOR[corner.corner] : !hover ? "" : hit?.type === "port" ? "crosshair" : "pointer";
+        e.currentTarget.title = hover?.startsWith("entity:") ? t("follow.hint") : "";
         repaint.request();
       }
       return;
@@ -289,15 +335,30 @@ export function Studio() {
       const [dx, dy] = [w.x - g.start.x, w.y - g.start.y];
       if (!g.moved && Math.hypot(dx, dy) * camera.zoom < 4) return;
       g.moved = true;
-      s.drag = { ids: g.ids, offset: { x: snap(g.anchor.x + dx) - g.anchor.x, y: snap(g.anchor.y + dy) - g.anchor.y } };
+      // Being in line with another block matters more than the grid.
+      const others = sc.nodes.filter((n) => !g.ids.has(n.id)).map((n) => rectOf(n));
+      const near = guides({ ...g.box, x: g.box.x + dx, y: g.box.y + dy }, others, 6 / camera.zoom);
+      s.guides = near.lines;
+      s.drag = {
+        ids: g.ids,
+        offset: {
+          x: near.dx === null ? snap(g.anchor.x + dx) - g.anchor.x : Math.round(dx + near.dx),
+          y: near.dy === null ? snap(g.anchor.y + dy) - g.anchor.y : Math.round(dy + near.dy),
+        },
+      };
       e.currentTarget.style.cursor = "grabbing";
+    } else if (g.type === "resize") {
+      s.resize = { id: g.id, rect: resized(g.rect, g.corner, { x: snap(w.x), y: snap(w.y) }) };
     } else if (g.type === "link") {
       s.link = { from: g.from, to: w, target: dropTarget(sc, w, g.from)?.id ?? null };
     } else {
       const r = { x: Math.min(w.x, g.start.x), y: Math.min(w.y, g.start.y), w: Math.abs(w.x - g.start.x), h: Math.abs(w.y - g.start.y) };
       s.marquee = r;
-      const nodes = sc.nodes.filter((n) => g.base.has(n.id) || overlaps(rectOf(n), r)).map((n) => n.id);
-      if (nodes.join() !== store.get().selection.nodes.join()) select({ nodes, edges: [] });
+      const nodes = sc.nodes.filter((n) => g.base.nodes.includes(n.id) || overlaps(rectOf(n), r)).map((n) => n.id);
+      // A frame is chosen only when all of it is inside.
+      const notes = sc.notes.filter((n) => g.base.notes?.includes(n.id) || (n.kind === "note" ? overlaps(n, r) : within(n, r))).map((n) => n.id);
+      const now = store.get().selection;
+      if (nodes.join() !== now.nodes.join() || notes.join() !== (now.notes ?? []).join()) select({ nodes, edges: [], notes });
     }
     repaint.request();
   };
@@ -311,13 +372,19 @@ export function Studio() {
     if (g.type === "move") {
       const { drag } = s;
       s.drag = null;
+      s.guides = [];
       if (drag && (drag.offset.x || drag.offset.y)) move(g.ids, drag.offset.x, drag.offset.y);
+      else if (!g.moved && g.entity !== null) followEntity(g.entity);
       else if (!g.moved && g.toggle) {
-        // Clicking an already selected node reduces or toggles the selection.
-        const { nodes } = store.get().selection;
-        if (e.shiftKey || e.ctrlKey || e.metaKey) select({ nodes: nodes.filter((x) => x !== g.toggle), edges: [] });
-        else select({ nodes: [g.toggle], edges: [] });
+        // Clicking an already selected element reduces or toggles the selection.
+        const { kind, id } = g.toggle;
+        const { selection } = store.get();
+        if (e.shiftKey || e.ctrlKey || e.metaKey) select({ ...selection, [kind]: selection[kind]?.filter((x) => x !== id) });
+        else select({ nodes: [], edges: [], [kind]: [id] });
       }
+    } else if (g.type === "resize") {
+      if (s.resize) resizeNote(g.id, s.resize.rect);
+      s.resize = null;
     } else if (g.type === "link") {
       const target = s.link?.target;
       s.link = null;
@@ -337,13 +404,36 @@ export function Studio() {
     if (hit?.type === "node" || hit?.type === "port") {
       if (!store.get().selection.nodes.includes(hit.id)) select({ nodes: [hit.id], edges: [] });
       const n = sc.nodes.find((x) => x.id === hit.id);
+      const chosen = store.get().selection.nodes.length;
       items.push(
         { label: t("menu.properties"), icon: "edit", run: () => store.set({ rightOpen: true }) },
         { label: t("menu.duplicate"), icon: "copy", shortcut: "Ctrl+D", run: duplicateSelection },
       );
       if (n && hasUnits(n))
         items.push({ label: t("action.clone_plus_one"), icon: "clone", run: () => void clonePlusOne(sc, n.id, t("bottleneck.variant", { name: n.name })) });
-      items.push("separator", { label: t("action.delete"), icon: "trash", shortcut: "Del", danger: true, run: removeSelection });
+      if (chosen > 1)
+        items.push({
+          label: t("menu.align"),
+          icon: "align_left",
+          items: [
+            ...ALIGNMENTS.map((a) => ({ label: t(`align.${a}`), icon: `align_${a}` as const, run: () => alignSelection(a) })),
+            "separator",
+            ...(["horizontal", "vertical"] as const).map((a) => ({ label: t(`align.${a}`), icon: `spread_${a}` as const, disabled: chosen < 3, run: () => distributeSelection(a) })),
+          ],
+        });
+      items.push(
+        { label: t("cmd.frame"), icon: "frame", shortcut: "Ctrl+Shift+G", run: () => frameSelection(t("note.new_frame")) },
+        "separator",
+        { label: t("action.delete"), icon: "trash", shortcut: "Del", danger: true, run: removeSelection },
+      );
+    } else if (hit?.type === "note") {
+      if (!store.get().selection.notes?.includes(hit.id)) select({ nodes: [], edges: [], notes: [hit.id] });
+      items.push(
+        { label: t("note.edit"), icon: "edit", run: () => editNote(hit.id) },
+        { label: t("menu.duplicate"), icon: "copy", shortcut: "Ctrl+D", run: duplicateSelection },
+        "separator",
+        { label: t("action.delete"), icon: "trash", shortcut: "Del", danger: true, run: removeSelection },
+      );
     } else if (hit?.type === "edge") {
       select({ nodes: [], edges: [hit.id] });
       items.push(
@@ -352,8 +442,13 @@ export function Studio() {
         { label: t("action.delete"), icon: "trash", shortcut: "Del", danger: true, run: removeSelection },
       );
     } else {
-      for (const type of NODE_TYPES)
-        items.push({ label: t("menu.add", { type: t(`node.${type}`) }), icon: type, run: () => add(type, w) });
+      const group = (label: string, types: readonly Item[]): MenuEntry => ({
+        label: t("menu.add", { type: label }),
+        icon: types[0],
+        items: types.map((type) => ({ label: t(`node.${type}`), icon: type, run: () => add(type, w) })),
+      });
+      for (const g of NODE_GROUPS) items.push(group(t(`blocks.${g.id}`), g.types));
+      items.push(group(t("blocks.organize"), ["frame", "note"]));
       items.push(
         "separator",
         { label: t("menu.paste"), icon: "copy", shortcut: "Ctrl+V", disabled: !canPaste(), run: paste },
@@ -375,7 +470,11 @@ export function Studio() {
         onPointerUp={onPointerUp}
         onPointerCancel={onPointerUp}
         onContextMenu={openMenu}
-        onDoubleClick={() => store.set({ rightOpen: true })}
+        onDoubleClick={() => {
+          const [note] = store.get().selection.notes ?? [];
+          if (note) editNote(note);
+          else store.set({ rightOpen: true });
+        }}
       />
       {scenario && scenario.nodes.length === 0 && (
         <div className="canvas-hint">
@@ -406,10 +505,32 @@ export function Studio() {
           </span>
         )}
       </div>
-      <Categories />
+      <div className="canvas-corner">
+        <FollowCard />
+        {prefs.minimap && <Minimap />}
+        <Categories />
+      </div>
       {menu && <Menu {...menu} onClose={closeMenu} />}
     </div>
   );
+}
+
+/** Corner of the only selected note under the pointer. */
+function cornerAt(s: Scene, p: Point): { id: string; corner: Corner; rect: Rect } | null {
+  if (s.selectedNotes.size !== 1 || s.selectedNodes.size) return null;
+  const n = s.scenario?.notes.find((x) => s.selectedNotes.has(x.id));
+  const hit = n && corners(n).find(([, q]) => Math.hypot(q.x - p.x, q.y - p.y) <= 8 / camera.zoom);
+  return hit ? { id: n.id, corner: hit[0], rect: noteRect(n) } : null;
+}
+/** Entity drawn under the pointer. */
+function entityAt(s: Scene, p: Point): number | null {
+  let best: number | null = null;
+  let dist = Math.max(5, 7 / camera.zoom);
+  for (const e of s.entities) {
+    const d = Math.hypot(e.at.x - p.x, e.at.y - p.y);
+    if (d <= dist) [best, dist] = [e.id, d];
+  }
+  return best;
 }
 
 /** Text of a connection: probability or condition of its router. */
@@ -494,6 +615,8 @@ export function issueText(i: Issue, sc: Scenario | null, t: ReturnType<typeof us
   const name = (id?: string) => sc?.nodes.find((n) => n.id === id)?.name ?? id ?? "";
   const where = node ?? (edge ? `${name(edge.from)} → ${name(edge.to)}` : "");
   const text = t(`issue.${i.code}` as Key);
-  const detail = i.detail ? ` (${name(i.detail)})` : "";
+  const part = t(`part.${i.detail}` as Key);
+  const schedule = sc?.schedules.find((s) => s.id === i.detail)?.name;
+  const detail = i.detail ? ` (${part.startsWith("part.") ? (schedule ?? name(i.detail)) : part})` : "";
   return `${where ? `${where}: ` : ""}${text.startsWith("issue.") ? i.message : text}${detail}`;
 }

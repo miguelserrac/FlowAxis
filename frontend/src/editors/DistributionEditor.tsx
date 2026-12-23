@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
 import { DensityChart } from "../charts/charts";
+import { errorText } from "../lib/errors";
 import { useT } from "../lib/i18n";
 import { ipc } from "../lib/ipc";
 import { convertDistribution, DISTRIBUTIONS } from "../lib/model";
+import { useApp } from "../lib/store";
 import type { DensityPreview, Distribution } from "../lib/types";
 import { Button, DurationInput, Field, NumberInput, Select, Toggle } from "../ui/controls";
 
@@ -67,6 +69,7 @@ function EmpiricalTable({ value, onChange }: { value: Extract<Distribution, { ty
 }
 
 function Preview({ value }: { value: Distribution }) {
+  const lang = useApp((s) => s.prefs.lang);
   const [state, setState] = useState<{ data?: DensityPreview; error?: string }>({});
   useEffect(() => {
     let alive = true;
@@ -78,6 +81,6 @@ function Preview({ value }: { value: Distribution }) {
       alive = false;
     };
   }, [value]);
-  if (state.error) return <p className="note bad">{state.error}</p>;
+  if (state.error) return <p className="note bad">{errorText(state.error, lang)}</p>;
   return state.data ? <DensityChart data={state.data} /> : <div className="chart density" />;
 }

@@ -384,9 +384,16 @@ impl Hub {
         self.travel(History::redo)
     }
 
-    pub fn update_meta(&self, meta: ProjectMeta, settings: ProjectSettings) -> Res<()> {
+    pub fn update_meta(&self, meta: ProjectMeta, settings: ProjectSettings, origin: Origin) -> Res<()> {
         monte_carlo::check_config(&settings.run)?;
-        self.change(Change::new(ChangeKind::Settings, Origin::Ui).merged("settings"), |p| {
+        let mut c = Change::new(ChangeKind::Settings, origin);
+        if origin == Origin::Ui {
+            // Typing in a form is one step, and it may be halfway.
+            c = c.merged("settings");
+        } else {
+            settings.calendar.check()?;
+        }
+        self.change(c, |p| {
             // The dates belong to the file, not to whoever edits the form.
             p.meta = ProjectMeta { created: p.meta.created, modified: p.meta.modified, ..meta };
             p.settings = settings;
@@ -495,7 +502,7 @@ impl Hub {
 
     /// Stores the graph edited in the interface. Consecutive edits with the
     /// same `merge` are undone together.
-    pub fn update_scenario(&self, id: &str, nodes: Vec<Node>, edges: Vec<Edge>, schedules: Vec<Schedule>, merge: Option<String>) -> Res<DocumentStatus> {
+    pub fn update_scenario(&self, id: &str, nodes: Vec<Node>, edges: Vec<Edge>, schedules: Vec<Schedule>, notes: Vec<Annotation>, merge: Option<String>) -> Res<DocumentStatus> {
         let layout = merge.as_deref() == Some("layout");
         let mut c = Change::new(if layout { ChangeKind::Layout } else { ChangeKind::Model }, Origin::Ui);
         c.merge = merge;
@@ -504,7 +511,7 @@ impl Hub {
             if sc.locked {
                 return Err("the scenario is locked".into());
             }
-            (sc.nodes, sc.edges, sc.schedules) = (nodes, edges, schedules);
+            (sc.nodes, sc.edges, sc.schedules, sc.notes) = (nodes, edges, schedules, notes);
             check_structure(sc)
         })?;
         Ok(self.read()?.status())
@@ -747,6 +754,18 @@ impl Hub {
             }
         }
         Ok(check)
+    }
+
+    /// The last results as a table, with a heading in its first row. Without
+    /// identifiers, those of every scenario.
+    pub fn results_table(&self, ids: &[String], lang: Lang) -> Res<Vec<Vec<report::Cell>>> {
+        let mut p = {
+            let s = self.read()?;
+            ids.iter().try_for_each(|i| find(&s.project, i).map(|_| ()))?;
+            s.project.clone()
+        };
+        p.scenarios.retain(|s| ids.is_empty() || ids.contains(&s.id));
+        Ok(report::results(&p, lang))
     }
 
     /// Main conclusions of the last results of a scenario, in plain words.

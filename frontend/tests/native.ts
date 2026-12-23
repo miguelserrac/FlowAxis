@@ -5,7 +5,7 @@ import { vi } from "vitest";
 import type { Library, Project, ProjectView, Scenario } from "../src/lib/types";
 
 export const scenario = (id: string, name = id, locked = false): Scenario =>
-  ({ id, name, locked, origin: "user", nodes: [], edges: [], schedules: [], last_result: null, result_stale: false }) as unknown as Scenario;
+  ({ id, name, locked, origin: "user", nodes: [], edges: [], schedules: [], notes: [], last_result: null, result_stale: false }) as unknown as Scenario;
 
 const blank = (name: string): Project =>
   ({
@@ -77,7 +77,7 @@ export class Native {
       case "library":
         return clone(this.library);
       case "update_scenario":
-        return this.change(() => Object.assign(at(a.id), clone({ nodes: a.nodes, edges: a.edges, schedules: a.schedules })));
+        return this.change(() => Object.assign(at(a.id), clone({ nodes: a.nodes, edges: a.edges, schedules: a.schedules, notes: a.notes })));
       case "update_settings":
         return void this.change((p) => Object.assign(p, clone({ meta: a.meta, settings: a.settings })));
       case "set_scenario_info":

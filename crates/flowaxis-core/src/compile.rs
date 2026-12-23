@@ -214,6 +214,9 @@ pub struct CompiledModel {
     feed_start: Vec<u32>,
     feed_nodes: Vec<u32>,
     pub categories: Vec<String>,
+    /// Names of the attributes and of their text values.
+    pub attributes: Vec<String>,
+    pub symbols: Vec<String>,
     pub clock: Clock,
     /// True when at least one sink has a lead-time target.
     pub has_sla: bool,
@@ -494,6 +497,8 @@ impl CompiledModel {
             feed_start: vec![0; n + 1],
             feed_nodes: Vec::new(),
             categories: cats.0,
+            attributes: keys.0,
+            symbols: syms.0,
             clock,
             has_sla,
             siblings: vec![Vec::new(); n],

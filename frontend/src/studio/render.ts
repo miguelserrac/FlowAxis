@@ -1,12 +1,13 @@
 // Canvas 2D drawing of the diagram and its live state. Everything is read
 // from plain objects; nothing here triggers a React render.
 
-import { live } from "../lib/live";
+import { live, trendOf } from "../lib/live";
 import { capacityOf, hasInput, hasOutput, hasUnits, HOLDS, needsOf, poolsOf } from "../lib/model";
-import type { Edge, Issue, Node, NodeFrame, Scenario } from "../lib/types";
+import type { Edge, Issue, Node, NodeFrame, Note, Scenario } from "../lib/types";
 import { iconPath, type IconName } from "../ui/icons";
 import { camera } from "./camera";
 import { curve, inPort, outPort, pointAt, rectOf, type Bezier, type Point, type Rect } from "./geometry";
+import { corners, noteRect, type Guide } from "./organize";
 
 export interface Palette {
   canvas: string;
@@ -57,12 +58,18 @@ export interface Scene {
   scenario: Scenario | null;
   selectedNodes: Set<string>;
   selectedEdges: Set<string>;
+  selectedNotes: Set<string>;
   hover: string | null;
   issues: Map<string, Issue["severity"]>;
   heatMap: boolean;
-  /** Nodes being dragged. */
+  sparklines: boolean;
+  /** Blocks and notes being dragged. */
   drag: { ids: Set<string>; offset: Point } | null;
   link: { from: string; to: Point; target: string | null } | null;
+  /** Lines that show what the dragged blocks are aligned with. */
+  guides: Guide[];
+  /** New size of a note while a corner is dragged. */
+  resize: { id: string; rect: Rect } | null;
   marquee: Rect | null;
   ghost: { rect: Rect; label: string } | null;
   remote: { nodes: Set<string>; edges: Set<string>; at: number };
@@ -74,6 +81,8 @@ export interface Scene {
   };
   /** Curves of the last repaint, for hit testing. */
   curves: Map<string, Bezier>;
+  /** Entities of the last repaint that can be clicked. */
+  entities: { id: number; at: Point }[];
 }
 
 const PULSE_MS = 2600;
@@ -139,8 +148,21 @@ function trace(c: CanvasRenderingContext2D, [a, b, d, e]: Bezier) {
   c.bezierCurveTo(b.x, b.y, d.x, d.y, e.x, e.y);
 }
 
+/** Marks an entity as clickable and circles the one that is followed. */
+function entity(c: CanvasRenderingContext2D, s: Scene, id: number | undefined, at: Point, r = 6) {
+  if (id === undefined) return;
+  s.entities.push({ id, at });
+  if (live.frame?.follow?.id !== id) return;
+  c.strokeStyle = s.palette.accentHi;
+  c.lineWidth = 1.8;
+  c.beginPath();
+  c.arc(at.x, at.y, r + 1, 0, Math.PI * 2);
+  c.stroke();
+}
+
 /** Colored pips: busy, blocked, waiting for resources, down and free channels. */
-function channels(c: CanvasRenderingContext2D, p: Palette, r: Rect, y: number, f: NodeFrame, right: number) {
+function channels(c: CanvasRenderingContext2D, s: Scene, r: Rect, y: number, f: NodeFrame, right: number, station: boolean) {
+  const p = s.palette;
   const total = Math.max(f.o, f.b);
   const shown = Math.min(total, 10);
   const size = 8;
@@ -152,15 +174,20 @@ function channels(c: CanvasRenderingContext2D, p: Palette, r: Rect, y: number, f
   add(f.blocked, p.bad);
   add(f.starved, p.warn);
   add(Math.max(0, f.b - f.blocked - f.starved), p.ok);
+  // Only some of the channels that are down hold an entity.
+  const held = Math.max(0, Math.min(f.down, f.t.length - (states.length - f.down)));
+  const inside = (k: number) => (!station ? undefined : k < f.down ? (k < held ? f.t[k] : undefined) : f.t[k - f.down + held])?.[1];
   let x = r.x + 12;
   for (let i = 0; i < shown && x + size < right; i++, x += size + 3) {
     c.beginPath();
     c.roundRect(x, y, size, size, 2);
     // With more channels than pips, each pip stands for a share of them.
-    const color = states[Math.floor((i * total) / shown)];
+    const k = Math.floor((i * total) / shown);
+    const color = states[k];
     if (color) {
       c.fillStyle = color;
       c.fill();
+      entity(c, s, inside(k), { x: x + size / 2, y: y + size / 2 });
     } else {
       c.strokeStyle = p.lineStrong;
       c.lineWidth = 1;
@@ -169,16 +196,18 @@ function channels(c: CanvasRenderingContext2D, p: Palette, r: Rect, y: number, f
   }
 }
 
-function tokens(c: CanvasRenderingContext2D, p: Palette, r: Rect, y: number, f: NodeFrame, right: number) {
+function tokens(c: CanvasRenderingContext2D, s: Scene, r: Rect, y: number, f: NodeFrame, right: number) {
+  const p = s.palette;
   let x = r.x + 12;
   let shown = 0;
   const badge = 30;
-  for (const cat of f.t) {
+  for (const [cat, id] of f.t) {
     if (x + 8 > right - (f.q > f.t.length ? badge : 0)) break;
     c.fillStyle = categoryColor(p, cat);
     c.beginPath();
     c.arc(x + 3.5, y + 4, 3.5, 0, Math.PI * 2);
     c.fill();
+    entity(c, s, id, { x: x + 3.5, y: y + 4 }, 4);
     x += 9;
     shown++;
   }
@@ -212,6 +241,88 @@ function loadBar(c: CanvasRenderingContext2D, p: Palette, r: Rect, share: number
   roundRect(c, { ...r, w: Math.max(r.h, r.w * share) }, r.h / 2);
   c.fillStyle = heatColor(p, share);
   c.fill();
+}
+
+/** Entities inside a block in the last snapshots, behind its figures. */
+function trend(c: CanvasRenderingContext2D, p: Palette, id: string, r: Rect) {
+  const v = trendOf(id);
+  if (v.length < 3) return;
+  const max = Math.max(...v, 3);
+  const [base, height] = [r.y + r.h - 1, 34];
+  c.save();
+  roundRect(c, r, 5, -1);
+  c.clip();
+  c.beginPath();
+  c.moveTo(r.x, base);
+  v.forEach((n, i) => c.lineTo(r.x + (i / (v.length - 1)) * r.w, base - (n / max) * height));
+  c.lineTo(r.x + r.w, base);
+  c.closePath();
+  c.globalAlpha = 0.13;
+  c.fillStyle = p.accentHi;
+  c.fill();
+  c.restore();
+}
+
+export const noteColor = (p: Palette, i: number) => (i ? (p.series[i - 1] ?? p.text3) : p.text3);
+
+/** Lines of a text in a width, with an ellipsis when they do not fit. */
+function lines(c: CanvasRenderingContext2D, text: string, width: number, max: number): string[] {
+  const out: string[] = [];
+  for (const paragraph of text.split("\n")) {
+    let line = "";
+    for (const word of paragraph.split(" ")) {
+      const next = line ? `${line} ${word}` : word;
+      if (line && c.measureText(next).width > width) {
+        out.push(line);
+        line = word;
+      } else line = next;
+    }
+    out.push(line);
+  }
+  const shown = out.slice(0, Math.max(1, max)).map((l) => ellipsis(c, l, width));
+  if (out.length > shown.length) shown[shown.length - 1] = ellipsis(c, `${shown[shown.length - 1]} ${out[shown.length]}…`, width);
+  return shown;
+}
+
+function drawNote(c: CanvasRenderingContext2D, s: Scene, n: Note, r: Rect) {
+  const p = s.palette;
+  const color = noteColor(p, n.color);
+  const selected = s.selectedNotes.has(n.id);
+  const frame = n.kind === "frame";
+  roundRect(c, r, frame ? 8 : 4);
+  c.fillStyle = `color-mix(in srgb, ${color} ${frame ? 6 : 16}%, ${frame ? "transparent" : p.canvas})`;
+  c.fill();
+  c.strokeStyle = selected ? p.accentHi : s.hover === n.id ? color : `color-mix(in srgb, ${color} ${frame ? 55 : 40}%, transparent)`;
+  c.lineWidth = selected ? 1.8 : 1.2;
+  c.stroke();
+  c.save();
+  roundRect(c, r, 4);
+  c.clip();
+  c.fillStyle = p.text;
+  c.textAlign = "left";
+  if (frame) {
+    // The title stays readable when the whole diagram is on screen.
+    const size = Math.min(26, Math.max(13, 11 / camera.zoom));
+    c.font = `600 ${size.toFixed(1)}px ${p.font}`;
+    c.fillText(ellipsis(c, n.text, r.w - 24), r.x + 12, r.y + 9 + size * 0.85);
+  } else {
+    c.font = `12px ${p.font}`;
+    lines(c, n.text, r.w - 20, Math.floor((r.h - 12) / 17)).forEach((l, i) => c.fillText(l, r.x + 10, r.y + 20 + i * 17));
+  }
+  c.restore();
+}
+
+function handles(c: CanvasRenderingContext2D, p: Palette, r: Rect) {
+  const size = 7 / camera.zoom;
+  for (const [, q] of corners(r)) {
+    c.beginPath();
+    c.rect(q.x - size / 2, q.y - size / 2, size, size);
+    c.fillStyle = p.canvas;
+    c.fill();
+    c.strokeStyle = p.accentHi;
+    c.lineWidth = 1.5 / camera.zoom;
+    c.stroke();
+  }
 }
 
 function drawNode(c: CanvasRenderingContext2D, s: Scene, sc: Scenario, n: Node, r: Rect, now: number) {
@@ -255,6 +366,17 @@ function drawNode(c: CanvasRenderingContext2D, s: Scene, sc: Scenario, n: Node, 
     c.fill();
     c.globalAlpha = 1;
   }
+  if (s.sparklines && detail && f && (hasUnits(n) || HOLDS.has(n.type) || n.type === "delay")) trend(c, p, n.id, r);
+  const followed = f !== null && live.frame?.follow?.now?.node === at;
+  if (followed) {
+    c.strokeStyle = p.accentHi;
+    c.lineWidth = 1.6;
+    c.setLineDash([4, 3]);
+    roundRect(c, r, 6, 4);
+    c.stroke();
+    c.setLineDash([]);
+  }
+  roundRect(c, r, 6);
   c.lineWidth = selected ? 1.6 : 1;
   c.strokeStyle = selected ? p.accentHi : s.hover === n.id ? p.lineStrong : p.line;
   c.stroke();
@@ -323,7 +445,7 @@ function drawNode(c: CanvasRenderingContext2D, s: Scene, sc: Scenario, n: Node, 
       const extra = f && f.q > 0 ? `${s.text.int(f.q)} · ` : "";
       c.fillStyle = p.text;
       c.fillText(extra + label, right, y + 8);
-      channels(c, p, r, y, f ?? { q: 0, b: 0, o: Math.min(200, capacityOf(sc, n) ?? 0), blocked: 0, starved: 0, down: 0, h: 0, u: 0, n: 0, l: 0, w: 0, t: [] }, right - 12 - c.measureText(extra + label).width);
+      channels(c, s, r, y, f ?? { q: 0, b: 0, o: Math.min(200, capacityOf(sc, n) ?? 0), blocked: 0, starved: 0, down: 0, h: 0, u: 0, n: 0, l: 0, w: 0, t: [] }, right - 12 - c.measureText(extra + label).width, n.type === "server");
       // Mean utilisation since the warm-up.
       const u = Math.min(1, f?.u ?? 0);
       loadBar(c, p, { x: r.x + 12, y: r.y + 59, w: r.w - 56, h: 4 }, u);
@@ -337,14 +459,14 @@ function drawNode(c: CanvasRenderingContext2D, s: Scene, sc: Scenario, n: Node, 
       const cap = n.type === "queue" ? n.config.capacity : n.type === "batch" && !n.config.by_category ? n.config.size : undefined;
       const text = cap !== undefined ? `${label}/${cap}` : label;
       c.fillText(text, right, r.y + 49);
-      if (f) tokens(c, p, r, r.y + 41, f, right - 8 - c.measureText(text).width);
+      if (f) tokens(c, s, r, r.y + 41, f, right - 8 - c.measureText(text).width);
       loadBar(c, p, { x: r.x + 12, y: r.y + 59, w: r.w - 22, h: 4 }, queueFill(n, f));
     } else if (n.type === "delay") {
       // Everybody inside advances at the same time.
       const label = s.text.int(f?.b ?? 0);
       c.fillStyle = p.text;
       c.fillText(label, right, r.y + 51);
-      if (f) tokens(c, p, r, r.y + 43, { ...f, q: f.b }, right - 8 - c.measureText(label).width);
+      if (f) tokens(c, s, r, r.y + 43, { ...f, q: f.b }, right - 8 - c.measureText(label).width);
     } else if (n.type !== "router") {
       c.fillStyle = p.text2;
       c.fillText(f ? s.text.int(f.n) : "0", right, r.y + 51);
@@ -372,6 +494,7 @@ export function draw(c: CanvasRenderingContext2D, s: Scene, dpr: number, now: nu
   c.setTransform(dpr, 0, 0, dpr, 0, 0);
   background(c, p);
   s.curves.clear();
+  s.entities = [];
   const sc = s.scenario;
   if (!sc) return false;
   const z = camera.zoom;
@@ -402,6 +525,9 @@ export function draw(c: CanvasRenderingContext2D, s: Scene, dpr: number, now: nu
       c.fillRect(cx - 220, cy - 220, 440, 440);
     }
   }
+
+  const placed = (n: Note) => (s.resize?.id === n.id ? s.resize.rect : noteRect(n, s.drag?.ids.has(n.id) ? s.drag.offset : undefined));
+  for (const kind of ["frame", "note"] as const) for (const n of sc.notes) if (n.kind === kind) drawNote(c, s, n, placed(n));
 
   // Shared resources: dotted links to the blocks that take them.
   c.setLineDash([2, 4]);
@@ -485,6 +611,7 @@ export function draw(c: CanvasRenderingContext2D, s: Scene, dpr: number, now: nu
         c.lineWidth = 1.2;
         c.stroke();
       }
+      entity(c, s, it.entity, pos, 5);
     }
     live.particles = alive;
     animating ||= alive.length > 0;
@@ -493,6 +620,24 @@ export function draw(c: CanvasRenderingContext2D, s: Scene, dpr: number, now: nu
   for (const n of sc.nodes) {
     const r = rects.get(n.id);
     if (r) drawNode(c, s, sc, n, r, now);
+  }
+
+  if (s.selectedNotes.size === 1 && !s.selectedNodes.size) {
+    const n = sc.notes.find((x) => s.selectedNotes.has(x.id));
+    if (n) handles(c, p, placed(n));
+  }
+  for (const g of s.guides) {
+    c.strokeStyle = p.accentHi;
+    c.lineWidth = 1 / z;
+    c.beginPath();
+    if (g.axis === "x") {
+      c.moveTo(g.at, g.from - 12);
+      c.lineTo(g.at, g.to + 12);
+    } else {
+      c.moveTo(g.from - 12, g.at);
+      c.lineTo(g.to + 12, g.at);
+    }
+    c.stroke();
   }
 
   if (s.link) {

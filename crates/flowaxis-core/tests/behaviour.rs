@@ -546,3 +546,83 @@ fn live_playback_reports_compact_frames() {
     assert!(f.kpis.completed > 20 && !f.moves.is_empty());
     assert!(serde_json::to_string(&f).unwrap().len() < 8_000);
 }
+
+#[test]
+fn an_entity_can_be_followed_until_it_leaves() {
+    let p = build(Template::Clinic, Lang::Es);
+    let sc = &p.scenarios[0];
+    let soon = std::time::Duration::from_secs(5);
+    let mut l = live::LiveSim::new(sc, &calendar(), 1, 0.0, 1_800.0, 1).unwrap();
+    l.advance(9.0 * HOUR, soon);
+    while l.frame(false, 1.0).nodes.iter().all(|n| n.t.is_empty()) {
+        l.step_event();
+    }
+    let f = l.frame(false, 1.0);
+    assert!(f.follow.is_none());
+    let (node, id) = f.nodes.iter().enumerate().find_map(|(i, n)| n.t.first().map(|t| (i as u32, t.1))).unwrap();
+    assert!(l.follow(Some(id)) && !l.follow(Some(u32::MAX - 1)) && l.follow(Some(id)));
+    let first = l.frame(false, 1.0).follow.unwrap();
+    assert_eq!((first.id, first.now.as_ref().unwrap().node, first.left), (id, node, None));
+    let mut last = first;
+    for _ in 0..20_000 {
+        l.step_event();
+        let f = l.frame(false, 1.0);
+        let now = f.follow.unwrap();
+        if let Some(s) = &now.now {
+            assert_eq!(s.node, now.route.last().unwrap().1);
+            assert!(s.waited + s.worked <= f.time - now.created_at + 1e-6);
+        }
+        assert_eq!(now.created_at, last.created_at);
+        last = now;
+        if last.left.is_some() {
+            break;
+        }
+    }
+    let end = last.route.last().unwrap();
+    assert_eq!(last.left, Some(end.0), "it leaves when it reaches an exit");
+    assert!(matches!(sc.nodes[end.1 as usize].kind, NodeKind::Sink(_)) && last.now.is_none());
+    assert!(last.route.windows(2).all(|w| w[0].0 <= w[1].0));
+    assert!(l.follow(None) && l.frame(false, 1.0).follow.is_none());
+}
+
+#[test]
+fn following_somebody_changes_nothing() {
+    // With groups, resources kept and assemblies.
+    for template in Template::ALL {
+        let p = build(template, Lang::Es);
+        let sc = &p.scenarios[0];
+        let run = |follow: bool| {
+            let mut l = live::LiveSim::new(sc, &calendar(), 7, 0.0, 1_800.0, 1).unwrap();
+            for k in 0..60 {
+                l.advance(HOUR, std::time::Duration::from_secs(9));
+                let f = l.frame(false, 1.0);
+                if follow && f.follow.as_ref().is_none_or(|x| x.left.is_some()) {
+                    let all: Vec<u32> = f.nodes.iter().flat_map(|n| n.t.iter().map(|t| t.1)).collect();
+                    if !all.is_empty() {
+                        assert!(l.follow(Some(all[k % all.len()])), "{template:?}");
+                        assert!(l.frame(false, 1.0).follow.unwrap().now.is_some());
+                    }
+                }
+            }
+            let k = l.frame(false, 1.0).kpis;
+            (k.events, k.completed, k.wait_mean.map(f64::to_bits))
+        };
+        assert_eq!(run(false), run(true), "{template:?}");
+    }
+}
+
+#[test]
+fn frames_and_notes_do_not_change_the_simulation() {
+    let mut sc = build(Template::Clinic, Lang::Es).scenarios.remove(0);
+    let plain = sc.clone();
+    let note = |id: &str, kind, text: &str| Annotation { id: id.into(), kind, x: -300.0, y: -200.0, w: 500.0, h: 120.0, text: text.into(), color: 1 };
+    sc.notes = vec![note("a", AnnotationKind::Frame, "Admisión <1>"), note("b", AnnotationKind::Note, "Primera línea\nSegunda línea bastante más larga que el ancho")];
+    assert!(sc.same_dynamics(&plain) && validate(&sc).iter().all(|i| i.code != "invalid_note"));
+    assert_eq!(study::fingerprint(&sc, &calendar()), study::fingerprint(&plain, &calendar()));
+    let svg = diagram::svg(&sc, &text::Text { lang: Lang::Es, currency: "€" });
+    assert!(svg.contains("Admisión &lt;1&gt;") && svg.contains("Segunda línea"));
+    let same = persist::from_json(&persist::to_json(&Project { scenarios: vec![sc.clone()], active_scenario: sc.id.clone(), ..build(Template::Blank, Lang::Es) }).unwrap()).unwrap();
+    assert_eq!(same.scenarios[0].notes, sc.notes);
+    sc.notes.push(note("a", AnnotationKind::Note, ""));
+    assert!(validate(&sc).iter().any(|i| i.code == "invalid_note" && i.structural));
+}

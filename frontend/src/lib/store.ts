@@ -6,6 +6,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { camera } from "../studio/camera";
 import { createStore, useStore } from "./create";
+import { errorText } from "./errors";
 import { translate, type Key } from "./i18n";
 import { ipc } from "./ipc";
 import { forgetForms } from "./kept";
@@ -40,6 +41,8 @@ export type AnalysisTab = "sensitivity" | "shifts" | "fit" | "queues";
 export interface Selection {
   nodes: string[];
   edges: string[];
+  /** Frames and notes. */
+  notes?: string[];
 }
 export interface Toast {
   id: number;
@@ -54,7 +57,7 @@ export type Dialog =
   | { type: "import_scenarios"; offers: ScenarioOffer[] }
   | { type: "discard"; proceed: () => void }
   | { type: "recovery"; recovery: Recovery }
-  | { type: "properties" | "versions" | "shortcuts" | "about" }
+  | { type: "properties" | "versions" | "shortcuts" | "about" | "guide" | "goto" }
   | { type: "template"; template?: TemplateInfo };
 
 /** Section of the start screen. */
@@ -91,6 +94,8 @@ export interface State {
   leftOpen: boolean;
   rightOpen: boolean;
   heatMap: boolean;
+  /** Step of the tour, while it is shown. */
+  tour: number | null;
   /** Schedule open in the resources view. */
   scheduleId: string | null;
   version: string;
@@ -126,6 +131,8 @@ export const store = createStore<State>({
     right_width: 290,
     startup: "home",
     minimap: true,
+    sparklines: true,
+    tour_done: true,
   },
   mcp: { enabled: false, running: false, port: 7420, error: null, executable: "FlowAxis.exe" },
   mcpPulse: 0,
@@ -136,6 +143,7 @@ export const store = createStore<State>({
   leftOpen: true,
   rightOpen: true,
   heatMap: false,
+  tour: null,
   scheduleId: null,
   version: "",
   cores: 1,
@@ -158,6 +166,7 @@ export const untitled = (name: string) => (name.toLowerCase().includes(t("file.u
 let toastId = 0;
 export function toast(text: string, tone: Toast["tone"] = "info", action?: Toast["action"]) {
   const id = ++toastId;
+  if (tone === "error") text = errorText(text, store.get().prefs.lang);
   store.set((s) => ({ toasts: [...s.toasts.filter((t) => t.text !== text).slice(-3), { id, tone, text, action }] }));
   setTimeout(() => dismissToast(id), tone === "error" || action ? 9000 : 4500);
 }
@@ -188,12 +197,13 @@ function applyView(v: ProjectView, keepSelection = true) {
   const active = activeOf(v.project);
   const nodes = new Set(active?.nodes.map((n) => n.id));
   const edges = new Set(active?.edges.map((e) => e.id));
+  const notes = new Set(active?.notes.map((n) => n.id));
   store.set((s) => ({
     project: v.project,
     path: v.path,
     status: v.status,
     selection: keepSelection
-      ? { nodes: s.selection.nodes.filter((id) => nodes.has(id)), edges: s.selection.edges.filter((id) => edges.has(id)) }
+      ? { nodes: s.selection.nodes.filter((id) => nodes.has(id)), edges: s.selection.edges.filter((id) => edges.has(id)), notes: s.selection.notes?.filter((id) => notes.has(id)) }
       : NO_SELECTION,
   }));
   refreshIssues();
@@ -230,7 +240,7 @@ async function refreshIssues() {
 
 // ------------------------------------------------------------------- editing
 
-const graphOf = (s: Scenario): Graph => ({ nodes: s.nodes, edges: s.edges, schedules: s.schedules });
+const graphOf = (s: Scenario): Graph => ({ nodes: s.nodes, edges: s.edges, schedules: s.schedules, notes: s.notes });
 
 let pending: { id: string; timer: number; merge?: string } | null = null;
 let sending: Promise<void> = Promise.resolve();
@@ -398,8 +408,9 @@ async function guarded(proceed: () => void) {
 }
 function opened(v: ProjectView) {
   camera.fit = true;
+  camera.whole = false;
   forgetForms();
-  store.set({ scheduleId: null, home: null, dialog: null, view: "studio" });
+  store.set((s) => ({ scheduleId: null, home: null, dialog: null, view: "studio", tour: s.prefs.tour_done ? null : 0 }));
   applyView(v, false);
   void refreshLibrary();
 }
@@ -496,6 +507,15 @@ export const applySizing = (name: string) =>
   });
 export const cancelJob = () => void ipc.cancelJob().catch(fail);
 
+/** Shows the tour of the window from its first step. */
+export const startTour = () => store.set({ tour: 0, view: "studio", home: null, leftOpen: true, rightOpen: true, dialog: null });
+
+/** Leaves the tour and does not offer it again. */
+export function endTour() {
+  store.set({ tour: null });
+  if (!store.get().prefs.tour_done) void setPreferences({ tour_done: true });
+}
+
 export const liveControl = (a: Parameters<typeof ipc.live>[0]) => void run(() => ipc.live(a));
 
 // ------------------------------------------------------------- native events
@@ -527,7 +547,7 @@ function onHub(e: HubEvent) {
       return;
     case "job_done":
       store.set({ job: null });
-      if (e.data.error) toast(e.data.error, e.data.error === "cancelled" ? "info" : "error");
+      if (e.data.error) toast(errorText(e.data.error, store.get().prefs.lang), e.data.error === "cancelled" ? "info" : "error");
       return;
     case "monte_carlo":
       void refresh();
@@ -580,7 +600,7 @@ export async function start() {
     applyView(s.view, false);
     store.set({ ready: true });
   } catch (e) {
-    store.set({ fatal: e instanceof Error ? e.message : String(e) });
+    store.set((s) => ({ fatal: errorText(e instanceof Error ? e.message : String(e), s.prefs.lang) }));
   }
   let title = "";
   const retitle = () => {

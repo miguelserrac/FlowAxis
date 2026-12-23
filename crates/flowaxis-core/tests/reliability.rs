@@ -285,3 +285,13 @@ fn holders_blocked_by_an_overflow_router_take_the_first_exit() {
     let r = run(&s, &cfg(100.0, 0.0, 2));
     close(stats(&r, "fast").served_per_hour.mean, 100.0, 0.03);
 }
+
+#[test]
+fn the_peaks_of_a_week_are_not_unlimited_growth() {
+    use flowaxis_core::templates::{build, Lang, Template};
+    let p = build(Template::Clinic, Lang::En);
+    let r = run(&p.scenarios[0], &p.settings.run);
+    let staff = r.nodes.iter().find(|n| n.node_id == "doctors").unwrap();
+    assert!(staff.occupancy.mean < 0.9);
+    assert!(!warned(&r, WarningCode::SustainedGrowth), "{:?}", r.warnings);
+}

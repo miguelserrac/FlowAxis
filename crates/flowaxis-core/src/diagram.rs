@@ -1,7 +1,7 @@
 //! Drawings of a model that do not need the interface.
 
 use crate::describe::{assumptions, kind_name};
-use crate::model::{NodeKind, RoutingRule, Scenario};
+use crate::model::{AnnotationKind, NodeKind, RoutingRule, Scenario};
 use crate::text::Text;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
@@ -70,6 +70,27 @@ pub(crate) fn clip(s: &str, width: f64, size: f64) -> String {
     out
 }
 
+/// Neutral and the six colors of frames and notes, for a light background.
+const NOTE_COLORS: [&str; 7] = ["#6b7785", "#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17"];
+
+/// Splits a text in lines of a width; the line breaks are kept.
+fn wrap(text: &str, width: f64, size: f64) -> Vec<String> {
+    let mut out = Vec::new();
+    for paragraph in text.lines() {
+        let mut line = String::new();
+        for word in paragraph.split(' ') {
+            let longer = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+            if !line.is_empty() && clip(&longer, width, size) != longer {
+                out.push(std::mem::replace(&mut line, word.to_string()));
+            } else {
+                line = longer;
+            }
+        }
+        out.push(clip(&line, width, size));
+    }
+    out
+}
+
 fn color(k: &NodeKind) -> &'static str {
     match k {
         NodeKind::Source(_) | NodeKind::Sink(_) => "#5b6675",
@@ -87,10 +108,31 @@ pub fn svg(sc: &Scenario, t: &Text) -> String {
     for n in &sc.nodes {
         (x0, y0, x1, y1) = (x0.min(n.x), y0.min(n.y), x1.max(n.x + W), y1.max(n.y + H));
     }
-    if sc.nodes.is_empty() {
+    for n in &sc.notes {
+        (x0, y0, x1, y1) = (x0.min(n.x), y0.min(n.y), x1.max(n.x + n.w), y1.max(n.y + n.h));
+    }
+    if x0 > x1 {
         (x0, y0, x1, y1) = (0.0, 0.0, W, H);
     }
     let mut body = String::new();
+    // Behind everything else, the frames below the notes.
+    for kind in [AnnotationKind::Frame, AnnotationKind::Note] {
+        for n in sc.notes.iter().filter(|n| n.kind == kind) {
+            let c = NOTE_COLORS[usize::from(n.color).min(NOTE_COLORS.len() - 1)];
+            let (fill, size) = if kind == AnnotationKind::Frame { (0.07, 12.0) } else { (0.16, 11.0) };
+            let _ = write!(
+                body,
+                r##"<rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="8" fill="{c}" fill-opacity="{fill}" stroke="{c}" stroke-opacity="0.55"/>"##,
+                n.x, n.y, n.w, n.h
+            );
+            let weight = if kind == AnnotationKind::Frame { r#" font-weight="600""# } else { "" };
+            let rows = ((n.h - 12.0) / (size * 1.4)).max(1.0) as usize;
+            for (i, line) in wrap(&n.text, n.w - 20.0, size).iter().take(if kind == AnnotationKind::Frame { 1 } else { rows }).enumerate() {
+                let y = n.y + 8.0 + size + i as f64 * size * 1.4;
+                let _ = write!(body, r##"<text x="{:.1}" y="{y:.1}" font-size="{size}"{weight} fill="#3d4754">{}</text>"##, n.x + 10.0, escape(line));
+            }
+        }
+    }
     for e in &sc.edges {
         let (Some(a), Some(b)) = (sc.node(&e.from), sc.node(&e.to)) else { continue };
         let (ax, ay, bx, by) = (a.x + W, a.y + H / 2.0, b.x, b.y + H / 2.0);

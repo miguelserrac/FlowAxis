@@ -3,7 +3,7 @@ import { clockText } from "../src/lib/format";
 import { attributesOf, categoriesOf, connect, createNode, duplicate, NODE_GROUPS, NODE_TYPES, pruneGraph, removeItems, usersOfPool } from "../src/lib/model";
 import type { Calendar, Graph, Node, NodeOf, NodeType } from "../src/lib/types";
 
-const empty: Graph = { nodes: [], edges: [], schedules: [] };
+const empty: Graph = { nodes: [], edges: [], schedules: [], notes: [] };
 const withNodes = (...types: NodeType[]) => types.reduce<Graph>((g, type) => ({ ...g, nodes: [...g.nodes, createNode(g, type, type, 0, 0)] }), empty);
 const get = <T extends NodeType>(g: Graph, type: T, i = 0) => g.nodes.filter((n) => n.type === type)[i] as NodeOf<T>;
 const patch = (g: Graph, id: string, config: object): Graph => ({ ...g, nodes: g.nodes.map((n) => (n.id === id ? ({ ...n, config: { ...n.config, ...config } } as Node) : n)) });

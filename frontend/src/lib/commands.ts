@@ -3,11 +3,14 @@
 
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { IconName } from "../ui/icons";
-import { arrange, canPaste, copySelection, cutSelection, duplicateSelection, fit, paste, removeSelection, selectAll, zoomBy } from "../studio/actions";
+import { alignSelection, arrange, canPaste, copySelection, cutSelection, distributeSelection, duplicateSelection, fit, frameSelection, paste, removeSelection, selectAll, sizeOf, zoomBy } from "../studio/actions";
 import { exportDiagram, exportReport, exportResults, importCsv, importScenarios } from "./exchange";
-import type { Key } from "./i18n";
+import type { Alignment, Axis } from "../studio/organize";
+import { translate, type Key } from "./i18n";
 import { ipc } from "./ipc";
 import { hud } from "./live";
+import { viewport } from "../studio/camera";
+import { bounds, hides } from "../studio/geometry";
 import {
   activeOf,
   canPlay,
@@ -23,6 +26,7 @@ import {
   saveProject,
   setPreferences,
   setView,
+  startTour,
   store,
   toast,
   undo,
@@ -51,12 +55,13 @@ export interface Command {
 
 const project = (s: State) => s.project !== null && s.home === null;
 const studio = (s: State) => project(s) && s.view === "studio";
-const selected = (s: State) => studio(s) && s.selection.nodes.length > 0;
+const selected = (s: State) => studio(s) && s.selection.nodes.length + (s.selection.notes?.length ?? 0) > 0;
 const editable = (s: State) => studio(s) && !activeOf(s.project)?.locked;
+const several = (n: number) => (s: State) => studio(s) && s.selection.nodes.length >= n;
 const idle = (s: State) => project(s) && !s.job;
 
 const home = (section: HomeSection) => () => store.set({ home: section });
-const dialog = (type: "properties" | "versions" | "shortcuts" | "about") => () => store.set({ dialog: { type } as Dialog });
+const dialog = (type: "properties" | "versions" | "shortcuts" | "about" | "guide" | "goto") => () => store.set({ dialog: { type } as Dialog });
 const analysis = (tab: AnalysisTab): Pick<Command, "enabled" | "run"> => ({ enabled: project, run: () => openAnalysis(tab) });
 const show = (view: View, n: number): Command => ({
   label: `view.${view}`,
@@ -67,6 +72,9 @@ const show = (view: View, n: number): Command => ({
   run: () => setView(view),
 });
 
+const aligned = (how: Alignment): Command => ({ label: `align.${how}`, icon: `align_${how}`, enabled: several(2), run: () => alignSelection(how) });
+const spread = (axis: Axis): Command => ({ label: `align.${axis}`, icon: `spread_${axis}`, enabled: several(3), run: () => distributeSelection(axis) });
+
 async function toggleFullscreen() {
   try {
     const w = getCurrentWindow();
@@ -74,6 +82,14 @@ async function toggleFullscreen() {
   } catch (e) {
     toast(String(e), "error");
   }
+}
+
+/** The map is only on screen when the diagram does not fit in it. */
+function toggleMinimap() {
+  const minimap = !store.get().prefs.minimap;
+  void setPreferences({ minimap });
+  const sc = activeOf(store.get().project);
+  if (minimap && sc && !hides(bounds(sc.nodes, sc.notes), viewport())) toast(translate(store.get().prefs.lang, "toast.minimap"));
 }
 
 const table = {
@@ -111,10 +127,19 @@ const table = {
     icon: "trash",
     keys: "Del",
     also: ["Backspace"],
-    enabled: (s) => studio(s) && s.selection.nodes.length + s.selection.edges.length > 0,
+    enabled: (s) => studio(s) && sizeOf(s.selection) > 0,
     run: removeSelection,
   },
   "edit.select_all": { label: "cmd.select_all", keys: "Ctrl+A", enabled: studio, run: selectAll },
+  "edit.frame": { label: "cmd.frame", icon: "frame", keys: "Ctrl+Shift+G", enabled: several(1), run: () => frameSelection(translate(store.get().prefs.lang, "note.new_frame")) },
+  "edit.align_left": aligned("left"),
+  "edit.align_center": aligned("center"),
+  "edit.align_right": aligned("right"),
+  "edit.align_top": aligned("top"),
+  "edit.align_middle": aligned("middle"),
+  "edit.align_bottom": aligned("bottom"),
+  "edit.spread_horizontal": spread("horizontal"),
+  "edit.spread_vertical": spread("vertical"),
   "edit.find": { label: "cmd.find", icon: "search", keys: "Ctrl+F", typing: true, enabled: project, run: () => store.set({ finder: "blocks" }) },
   "edit.preferences": { label: "cmd.preferences", icon: "settings", keys: "Ctrl+,", typing: true, run: () => (store.get().project ? store.set({ home: null, view: "settings" }) : store.set({ home: "settings" })) },
 
@@ -129,6 +154,8 @@ const table = {
   "view.left": { label: "cmd.left", keys: "Ctrl+B", enabled: project, checked: (s) => s.leftOpen, run: () => store.set((s) => ({ leftOpen: !s.leftOpen })) },
   "view.right": { label: "cmd.right", keys: "Ctrl+I", enabled: studio, checked: (s) => s.rightOpen, run: () => store.set((s) => ({ rightOpen: !s.rightOpen })) },
   "view.heat": { label: "studio.heat_map", icon: "heat", keys: "H", enabled: studio, checked: (s) => s.heatMap, run: () => store.set((s) => ({ heatMap: !s.heatMap })) },
+  "view.minimap": { label: "cmd.minimap", keys: "M", enabled: studio, checked: (s) => s.prefs.minimap, run: toggleMinimap },
+  "view.sparklines": { label: "cmd.sparklines", enabled: studio, checked: (s) => s.prefs.sparklines, run: () => void setPreferences({ sparklines: !store.get().prefs.sparklines }) },
   "view.fit": { label: "studio.fit", icon: "fit", keys: "F", enabled: studio, run: fit },
   "view.zoom_in": { label: "studio.zoom_in", icon: "plus", keys: "Ctrl++", also: ["Ctrl+="], enabled: studio, run: () => zoomBy(1.25) },
   "view.zoom_out": { label: "studio.zoom_out", icon: "minus", keys: "Ctrl+-", enabled: studio, run: () => zoomBy(1 / 1.25) },
@@ -141,6 +168,7 @@ const table = {
   "sim.play": { label: "cmd.play", icon: "play", keys: "F5", typing: true, enabled: (s) => project(s) && canPlay(), run: () => liveControl(hud.get().playing ? "pause" : "play") },
   "sim.step": { label: "cmd.step", icon: "step", keys: "F10", typing: true, enabled: (s) => project(s) && canPlay(), run: () => liveControl("step") },
   "sim.reset": { label: "cmd.reset", icon: "reset", keys: "Shift+F5", typing: true, enabled: (s) => project(s) && canPlay(), run: () => liveControl("reset") },
+  "sim.goto": { label: "cmd.goto", icon: "clock", keys: "Ctrl+G", typing: true, enabled: (s) => project(s) && canPlay(), run: dialog("goto") },
   "sim.monte_carlo": {
     label: "cmd.run_monte_carlo",
     icon: "monte_carlo",
@@ -165,6 +193,8 @@ const table = {
   "tools.mcp": { label: "cmd.mcp", icon: "mcp", run: () => (store.get().project ? store.set({ home: null, view: "settings" }) : store.set({ home: "settings" })) },
 
   // ------------------------------------------------------------------- help
+  "help.guide": { label: "cmd.guide", icon: "guide", run: dialog("guide") },
+  "help.tour": { label: "cmd.tour", enabled: project, run: startTour },
   "help.shortcuts": { label: "cmd.shortcuts", icon: "keyboard", keys: "F1", typing: true, run: dialog("shortcuts") },
   "help.updates": { label: "cmd.updates", icon: "external", run: () => void ipc.openReleases().catch((e) => toast(String(e), "error")) },
   "help.about": { label: "cmd.about", icon: "info", run: dialog("about") },
@@ -220,7 +250,7 @@ export const MENUS: MenuSpec[] = [
   },
   {
     label: "menu.edit",
-    items: ["edit.undo", "edit.redo", "-", "edit.cut", "edit.copy", "edit.paste", "edit.duplicate", "edit.delete", "edit.select_all", "-", "edit.find", "edit.preferences"],
+    items: ["edit.undo", "edit.redo", "-", "edit.cut", "edit.copy", "edit.paste", "edit.duplicate", "edit.delete", "edit.select_all", "-", "edit.frame", { label: "menu.align", items: ["edit.align_left", "edit.align_center", "edit.align_right", "edit.align_top", "edit.align_middle", "edit.align_bottom", "-", "edit.spread_horizontal", "edit.spread_vertical"] }, "-", "edit.find", "edit.preferences"],
   },
   {
     label: "menu.view",
@@ -236,6 +266,8 @@ export const MENUS: MenuSpec[] = [
       "view.left",
       "view.right",
       "view.heat",
+      "view.minimap",
+      "view.sparklines",
       "-",
       "view.fit",
       "view.zoom_in",
@@ -248,10 +280,10 @@ export const MENUS: MenuSpec[] = [
   },
   {
     label: "menu.simulation",
-    items: ["sim.play", "sim.step", "sim.reset", { label: "live.speed", list: "speeds" }, "-", "sim.monte_carlo", "sim.compare", "sim.optimize"],
+    items: ["sim.play", "sim.step", "sim.reset", "sim.goto", { label: "live.speed", list: "speeds" }, "-", "sim.monte_carlo", "sim.compare", "sim.optimize"],
   },
   { label: "menu.tools", items: ["tools.fit", "tools.queues", "tools.shifts", "tools.sensitivity", "-", "tools.mcp"] },
-  { label: "menu.help", items: ["help.shortcuts", "-", "help.updates", "help.about"] },
+  { label: "menu.help", items: ["help.guide", "help.tour", "help.shortcuts", "-", "help.updates", "help.about"] },
 ];
 
 // ---------------------------------------------------------------- shortcuts

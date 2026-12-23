@@ -83,8 +83,8 @@ pub fn get_project(app: State<'_, App>) -> Res<ProjectView> {
 // ------------------------------------------------------------------ scenarios
 
 #[tauri::command]
-pub fn update_scenario(app: State<'_, App>, id: String, nodes: Vec<Node>, edges: Vec<Edge>, schedules: Vec<Schedule>, merge: Option<String>) -> Res<DocumentStatus> {
-    app.hub.update_scenario(&id, nodes, edges, schedules, merge)
+pub fn update_scenario(app: State<'_, App>, id: String, nodes: Vec<Node>, edges: Vec<Edge>, schedules: Vec<Schedule>, notes: Vec<Annotation>, merge: Option<String>) -> Res<DocumentStatus> {
+    app.hub.update_scenario(&id, nodes, edges, schedules, notes, merge)
 }
 
 #[tauri::command]
@@ -114,7 +114,7 @@ pub fn set_scenario_info(app: State<'_, App>, id: String, name: Option<String>, 
 
 #[tauri::command]
 pub fn update_settings(app: State<'_, App>, meta: ProjectMeta, settings: ProjectSettings) -> Res<()> {
-    app.hub.update_meta(meta, settings)
+    app.hub.update_meta(meta, settings, Origin::Ui)
 }
 
 /// Undoes the latest change of the project; `None` when there is nothing left.
@@ -232,6 +232,9 @@ pub enum LiveAction {
     Step,
     Reset,
     Speed(f64),
+    /// Goes to an instant, in seconds, and pauses there.
+    Until(f64),
+    Follow(Option<u32>),
 }
 
 #[tauri::command]
@@ -242,6 +245,8 @@ pub fn live_control(app: State<'_, App>, action: LiveAction) {
         LiveAction::Step => LiveCommand::Step,
         LiveAction::Reset => LiveCommand::Reset,
         LiveAction::Speed(s) => LiveCommand::Speed(if s.is_finite() { s.clamp(0.0, 100_000.0) } else { 1.0 }),
+        LiveAction::Until(t) => LiveCommand::Until(if t.is_finite() { t.max(0.0) } else { 0.0 }),
+        LiveAction::Follow(id) => LiveCommand::Follow(id),
     });
 }
 

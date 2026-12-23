@@ -5,7 +5,7 @@ import { useFormat } from "../lib/format";
 import { useT, type Key } from "../lib/i18n";
 import { hud, trendOf, useHud, useNodeFrame } from "../lib/live";
 import { attributesOf, categoriesOf, createSchedule, hasUnits, HOLDS, HOUR, patchEdge, patchNode, removeItems, usersOfPool } from "../lib/model";
-import { edit, select, updateSettings, useApp, useScenario } from "../lib/store";
+import { edit, liveControl, select, updateSettings, useApp, useScenario } from "../lib/store";
 import type {
   ArrivalProcess,
   AttrInit,
@@ -17,11 +17,16 @@ import type {
   Graph,
   Node,
   NodeOf,
+  Note,
   Scenario,
 } from "../lib/types";
+import { SERIES } from "../charts/plot";
+import { alignSelection, distributeSelection, frameSelection, removeSelection, sizeOf } from "../studio/actions";
 import { conditionText, OPERATORS } from "../studio/labels";
+import { ALIGNMENTS, patchNote } from "../studio/organize";
 import { issueText } from "../studio/Studio";
 import { Button, currencyUnit, cx, DurationInput, Empty, Field, NumberInput, Section, Segmented, Select, TextInput, Toggle } from "../ui/controls";
+import { Explain, kpiHelp } from "../ui/Explain";
 import { Icon } from "../ui/icons";
 import { AssemblyForm, AssignForm, BatchForm, DelayForm, GateForm, ReleaseForm, SeizeForm, SeparateForm } from "./blocks";
 import { AttributeValue, ConstantInput, NeedsEditor, patch, SchedulePicker, setConfig, TimesEditor, TraceEditor } from "./forms";
@@ -35,7 +40,8 @@ export function Inspector() {
   const selection = useApp((s) => s.selection);
   const node = selection.nodes.length === 1 && !selection.edges.length ? scenario?.nodes.find((n) => n.id === selection.nodes[0]) : undefined;
   const edge = selection.edges.length === 1 && !selection.nodes.length ? scenario?.edges.find((e) => e.id === selection.edges[0]) : undefined;
-  const count = selection.nodes.length + selection.edges.length;
+  const count = sizeOf(selection);
+  const note = count === 1 && selection.notes?.length ? scenario?.notes.find((n) => n.id === selection.notes?.[0]) : undefined;
   if (!scenario) return null;
   return (
     <>
@@ -47,13 +53,16 @@ export function Inspector() {
         ))}
       </div>
       {/* The key restarts field drafts when the selection changes. */}
-      <div className="inspector-body" key={node?.id ?? edge?.id ?? "none"}>
+      <div className="inspector-body" key={node?.id ?? edge?.id ?? note?.id ?? "none"}>
         {count > 1 ? (
           <Empty icon="clone" title={t("inspector.multiple", { n: count })}>
-            <Button icon="trash" kind="danger" onClick={() => edit((g) => removeItems(g, selection.nodes, selection.edges))}>
+            {selection.nodes.length > 1 && <Arrangement count={selection.nodes.length} />}
+            <Button icon="trash" kind="danger" onClick={removeSelection}>
               {t("action.delete")}
             </Button>
           </Empty>
+        ) : note ? (
+          <NoteForm note={note} />
         ) : node ? (
           <>
             <NodeHeader node={node} scenario={scenario} />
@@ -69,6 +78,84 @@ export function Inspector() {
           <ModelProperties scenario={scenario} />
         )}
       </div>
+    </>
+  );
+}
+
+/** Alignment and distribution of the selected blocks. */
+function Arrangement({ count }: { count: number }) {
+  const t = useT();
+  return (
+    <div className="arrangement">
+      <div>
+        {ALIGNMENTS.map((a) => (
+          <Button key={a} icon={`align_${a}`} kind="ghost" title={t(`align.${a}`)} onClick={() => alignSelection(a)} />
+        ))}
+      </div>
+      <div>
+        {(["horizontal", "vertical"] as const).map((a) => (
+          <Button key={a} icon={`spread_${a}`} kind="ghost" title={t(`align.${a}`)} disabled={count < 3} onClick={() => distributeSelection(a)} />
+        ))}
+        <Button icon="frame" kind="ghost" title={t("cmd.frame")} onClick={() => frameSelection(t("note.new_frame"))} />
+      </div>
+    </div>
+  );
+}
+
+function NoteForm({ note }: { note: Note }) {
+  const t = useT();
+  const [draft, setDraft] = useState<string | null>(null);
+  const change = (c: Partial<Note>) => edit((g) => patchNote(g, note.id, c), { layout: true, merge: "note" });
+  const text = {
+    className: "note-text",
+    value: draft ?? note.text,
+    "aria-label": t(note.kind === "frame" ? "note.title" : "note.text"),
+    onChange: (e: { target: { value: string } }) => setDraft(e.target.value),
+    onBlur: () => {
+      if (draft !== null && draft !== note.text) change({ text: draft });
+      setDraft(null);
+    },
+  };
+  return (
+    <>
+      <div className="node-header">
+        <span className="kind">
+          <Icon name={note.kind} size={14} />
+          {t(`node.${note.kind}`)}
+        </span>
+        {note.kind === "frame" ? (
+          <span className="input">
+            <input type="text" maxLength={200} {...text} onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()} />
+          </span>
+        ) : (
+          <textarea rows={7} maxLength={2000} {...text} />
+        )}
+      </div>
+      <Section title={t("note.look")}>
+        <div className="note-colors" role="radiogroup" aria-label={t("note.color")}>
+          {[0, 1, 2, 3, 4, 5, 6].map((c) => (
+            <button
+              key={c}
+              type="button"
+              role="radio"
+              aria-checked={note.color === c}
+              aria-label={`${t("note.color")} ${c + 1}`}
+              className={cx(note.color === c && "active")}
+              style={{ background: c ? SERIES[c - 1] : "var(--text-3)" }}
+              onClick={() => change({ color: c })}
+            />
+          ))}
+        </div>
+        <div className="grid-2">
+          <Field label={t("note.width")}>
+            <NumberInput integer min={40} max={20000} value={note.w} onChange={(w) => change({ w })} />
+          </Field>
+          <Field label={t("note.height")}>
+            <NumberInput integer min={40} max={20000} value={note.h} onChange={(h) => change({ h })} />
+          </Field>
+        </div>
+        <p className="note">{t(note.kind === "frame" ? "note.frame_text" : "note.note_text")}</p>
+      </Section>
     </>
   );
 }
@@ -682,10 +769,10 @@ function FailuresForm({ node }: { node: NodeOf<"server"> }) {
 
 function Figure({ label, value, tone, hint }: { label: string; value: string; tone?: "ok" | "warn" | "bad"; hint?: string }) {
   return (
-    <div className="figure" title={hint}>
+    <div className="figure">
       <span>
         {tone && <i className={tone} />}
-        {label}
+        {hint ? <Explain text={hint}>{label}</Explain> : label}
       </span>
       <b>{value}</b>
     </div>
@@ -698,6 +785,7 @@ function NodeTelemetry({ node, scenario }: { node: Node; scenario: Scenario }) {
   const f = useFormat();
   const x = useNodeFrame(node.id);
   const time = useHud((s) => s.time);
+  const followed = useHud((s) => s.follow?.id);
   const stats = scenario.last_result?.nodes.find((n) => n.node_id === node.id);
   const station = hasUnits(node);
   const waits = station || HOLDS.has(node.type);
@@ -714,24 +802,36 @@ function NodeTelemetry({ node, scenario }: { node: Node; scenario: Scenario }) {
       <Section title={t("telemetry.live")}>
         {station && (
           <>
-            <Figure label={t("telemetry.utilization")} value={f.pct(x.u * 100)} tone={tone(x.u)} />
+            <Figure label={t("telemetry.utilization")} hint={t("help.utilization")} value={f.pct(x.u * 100)} tone={tone(x.u)} />
             <Figure label={t(node.type === "server" ? "telemetry.busy" : "telemetry.in_use")} value={`${x.b} / ${x.o}`} />
           </>
         )}
         {node.type === "delay" && <Figure label={t("telemetry.inside")} value={f.int(x.b)} />}
         {waits && <Figure label={t(station ? "telemetry.requests" : "telemetry.waiting")} value={f.int(x.q)} />}
-        {waits && <Figure label={t("telemetry.wait")} value={f.dur(x.w)} />}
+        {waits && <Figure label={t("telemetry.wait")} hint={t("help.block_wait")} value={f.dur(x.w)} />}
         {node.type === "server" && (
           <>
-            {x.blocked > 0 && <Figure label={t("telemetry.blocked")} value={f.int(x.blocked)} tone="bad" />}
-            {x.starved > 0 && <Figure label={t("telemetry.starved")} value={f.int(x.starved)} tone="warn" />}
+            {x.blocked > 0 && <Figure label={t("telemetry.blocked")} hint={t("help.blocked")} value={f.int(x.blocked)} tone="bad" />}
+            {x.starved > 0 && <Figure label={t("telemetry.starved")} hint={t("help.starved")} value={f.int(x.starved)} tone="warn" />}
             {x.down > 0 && <Figure label={t("telemetry.down")} value={f.int(x.down)} tone="bad" />}
           </>
         )}
         <Figure label={t(node.type === "source" ? "telemetry.created" : "telemetry.passed")} value={f.int(x.n)} />
-        {x.l > 0 && <Figure label={t("telemetry.lost")} value={f.int(x.l)} tone="warn" />}
-        {HOLDS.has(node.type) && <LiveTrend id={node.id} />}
+        {x.l > 0 && <Figure label={t("telemetry.lost")} hint={t("help.abandon_pct")} value={f.int(x.l)} tone="warn" />}
+        {(waits || node.type === "delay") && node.type !== "resource_pool" && <LiveTrend id={node.id} />}
       </Section>
+      {x.t.length > 0 && (
+        <Section title={t("follow.here")}>
+          <div className="entities">
+            {x.t.slice(0, 12).map(([category, id]) => (
+              <button key={id} type="button" className={cx(followed === id && "active")} title={t("follow.hint")} onClick={() => liveControl({ follow: followed === id ? null : id })}>
+                <i style={{ background: SERIES[category] ?? "var(--text-3)" }} />
+                {id}
+              </button>
+            ))}
+          </div>
+        </Section>
+      )}
       {stats && <ResultSummary node={node} scenario={scenario} />}
     </>
   );
@@ -744,7 +844,7 @@ function LiveTrend({ id }: { id: string | null }) {
   useHud((s) => s.time);
   return (
     <div className="trend">
-      <span>{t(id ? "telemetry.trend_queue" : "telemetry.trend_wip")}</span>
+      <span>{t(id ? "telemetry.trend_inside" : "telemetry.trend_wip")}</span>
       <Sparkline values={trendOf(id ?? "")} />
     </div>
   );
@@ -761,11 +861,11 @@ function ResultSummary({ node, scenario }: { node: Node; scenario: Scenario }) {
   return (
     <Section title={t("telemetry.last_run", { n: r.config.replications })}>
       {scenario.result_stale && <p className="note warn">{t("mc.stale")}</p>}
-      {hasUnits(node) && <Figure label={t("telemetry.utilization")} value={ci(s.utilization, (v) => f.num(v * 100)) + f.percent} tone={tone(s.utilization.mean)} />}
-      {(hasUnits(node) || HOLDS.has(node.type)) && <Figure label={t("telemetry.wait")} value={ci(s.wait_sec, (v) => f.num(f.durValue(v))) + ` ${f.unit}`} />}
-      <Figure label={t("telemetry.served_rate")} value={`${f.num(s.served_per_hour.mean)}/h`} />
+      {hasUnits(node) && <Figure label={t("telemetry.utilization")} hint={t("help.utilization")} value={ci(s.utilization, (v) => f.num(v * 100)) + f.percent} tone={tone(s.utilization.mean)} />}
+      {(hasUnits(node) || HOLDS.has(node.type)) && <Figure label={t("telemetry.wait")} hint={t("help.block_wait")} value={ci(s.wait_sec, (v) => f.num(f.durValue(v))) + ` ${f.unit}`} />}
+      <Figure label={t("telemetry.served_rate")} hint={t("help.served_rate")} value={`${f.num(s.served_per_hour.mean)}/h`} />
       {s.cost_per_hour !== 0 && <Figure label={t("telemetry.cost")} value={`${f.money(s.cost_per_hour)}/h`} />}
-      {b && <Figure label={t("bottleneck.score")} value={`${f.num(b.score, 0)} / 100`} tone={b.level === "healthy" ? "ok" : b.level === "pressure" ? "warn" : "bad"} />}
+      {b && <Figure label={t("bottleneck.score")} hint={t("help.score")} value={`${f.num(b.score, 0)} / 100`} tone={b.level === "healthy" ? "ok" : b.level === "pressure" ? "warn" : "bad"} />}
       {b?.cause && b.level !== "healthy" && <Figure label={t("bottleneck.cause")} value={t(`cause.${b.cause}`)} />}
     </Section>
   );
@@ -781,14 +881,14 @@ function GlobalTelemetry() {
   return (
     <Section title={t("telemetry.global")}>
       {!warm && <p className="note">{t("telemetry.warming")}</p>}
-      <Figure label="WIP" value={f.int(k.wip)} hint={t("kpi.wip_mean")} />
-      <Figure label={t("kpi.throughput")} value={`${f.num(k.throughput_per_hour)}/h`} />
-      <Figure label={t("kpi.wait_mean")} value={f.dur(k.wait_mean)} />
-      <Figure label={t("kpi.wait_p95")} value={f.dur(k.wait_p95)} />
-      <Figure label={t("kpi.lead_mean")} value={f.dur(k.lead_mean)} />
-      <Figure label={t("kpi.total_cost_per_hour")} value={k.cost_per_hour === null ? "–" : `${f.money(k.cost_per_hour)}/h`} />
-      <Figure label={t("kpi.sla_pct")} value={f.pct(k.sla_pct)} tone={k.sla_pct === null ? undefined : k.sla_pct >= 95 ? "ok" : k.sla_pct >= 85 ? "warn" : "bad"} />
-      <Figure label={t("kpi.abandon_pct")} value={f.pct(k.abandon_pct)} />
+      <Figure label="WIP" value={f.int(k.wip)} hint={kpiHelp("wip_mean", t)} />
+      <Figure label={t("kpi.throughput")} hint={kpiHelp("throughput_per_hour", t)} value={`${f.num(k.throughput_per_hour)}/h`} />
+      <Figure label={t("kpi.wait_mean")} hint={kpiHelp("wait_mean", t)} value={f.dur(k.wait_mean)} />
+      <Figure label={t("kpi.wait_p95")} hint={kpiHelp("wait_p95", t)} value={f.dur(k.wait_p95)} />
+      <Figure label={t("kpi.lead_mean")} hint={kpiHelp("lead_mean", t)} value={f.dur(k.lead_mean)} />
+      <Figure label={t("kpi.total_cost_per_hour")} hint={kpiHelp("total_cost_per_hour", t)} value={k.cost_per_hour === null ? "–" : `${f.money(k.cost_per_hour)}/h`} />
+      <Figure label={t("kpi.sla_pct")} hint={kpiHelp("sla_pct", t)} value={f.pct(k.sla_pct)} tone={k.sla_pct === null ? undefined : k.sla_pct >= 95 ? "ok" : k.sla_pct >= 85 ? "warn" : "bad"} />
+      <Figure label={t("kpi.abandon_pct")} hint={kpiHelp("abandon_pct", t)} value={f.pct(k.abandon_pct)} />
       <Figure label={t("telemetry.completed")} value={f.int(k.completed)} />
       <Figure label={t("telemetry.events")} value={f.int(k.events)} />
       <LiveTrend id={null} />

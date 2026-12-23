@@ -7,6 +7,7 @@ import { ipc } from "../lib/ipc";
 import { runCompare, useApp, useSettings } from "../lib/store";
 import type { Comparison, Delta, DiffEntry, KpiName } from "../lib/types";
 import { cx, Empty } from "../ui/controls";
+import { Explain, kpiHelp } from "../ui/Explain";
 import { Icon } from "../ui/icons";
 import { kpiText, RunNotices } from "./MonteCarlo";
 import { RunConfigBar } from "./RunConfigBar";
@@ -107,7 +108,9 @@ function Results({ comparison: c }: { comparison: Comparison }) {
             <tbody>
               {SCORE.filter((k) => base.result.kpis[k]).map((k) => (
                 <tr key={k}>
-                  <td>{t(`kpi.${k}`)}</td>
+                  <td>
+                    <Explain text={kpiHelp(k, t)}>{t(`kpi.${k}`)}</Explain>
+                  </td>
                   <td>{kpiText(k, base.result.kpis[k]?.mean, f)}</td>
                   {rest.map((i) => (
                     <td key={i.scenario_id}>

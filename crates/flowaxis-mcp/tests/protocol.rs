@@ -106,9 +106,11 @@ async fn handshake_lists_every_tool_and_resource() {
     assert_eq!(
         names,
         [
-            "apply_batch_edits", "clone_scenario", "compare_scenarios", "control_live_playback", "create_scenario_from_spec",
-            "delete_edge", "delete_node", "diagnose_bottlenecks", "get_model", "list_scenarios", "optimize_configuration",
-            "run_monte_carlo", "select_scenario", "set_edge", "upsert_node", "validate_model",
+            "analyze_sensitivity", "apply_batch_edits", "check_queueing_theory", "clone_scenario", "compare_scenarios",
+            "control_live_playback", "create_scenario_from_spec", "delete_edge", "delete_node", "delete_scenario",
+            "diagnose_bottlenecks", "fit_distribution", "get_model", "get_results_table", "list_scenarios",
+            "optimize_configuration", "queue_calculator", "run_monte_carlo", "save_project", "select_scenario", "set_edge",
+            "size_shifts", "update_project_settings", "upsert_node", "validate_model",
         ]
     );
     for t in tools["result"]["tools"].as_array().unwrap() {
@@ -122,7 +124,7 @@ async fn handshake_lists_every_tool_and_resource() {
         assert!(serde_json::from_str::<Value>(text).unwrap().is_object());
     }
     let schema = c.rpc("resources/read", json!({"uri": "flowaxis://schema/nodes"})).await.to_string();
-    for word in ["nhpp", "join_shortest_queue", "truncated_normal", "preempt_resume", "reneging", "mtbf", "seize", "alternatives", "assembly", "appointments", "priority_preemption", "max_wait_sec"] {
+    for word in ["nhpp", "join_shortest_queue", "truncated_normal", "preempt_resume", "reneging", "mtbf", "seize", "alternatives", "assembly", "appointments", "priority_preemption", "max_wait_sec", "upsert_note", "frame"] {
         assert!(schema.contains(word), "schema without {word}");
     }
 }
@@ -241,7 +243,7 @@ async fn scenarios_can_be_created_and_optimised() {
         assert_eq!(sc.schedules[0].values.len(), 168);
     }
     let r = c
-        .call("optimize_configuration", json!({"variables": [{"node_id": "s", "min": 2, "max": 6}], "target_sla_sec": 1200.0, "replications": 4}))
+        .call("optimize_configuration", json!({"variables": [{"node_id": "s", "min": 2, "max": 6}], "target_sla_sec": 1200.0, "run": {"replications": 4}, "constraints": [{"metric": "utilization", "node_id": "s", "max": 0.9}]}))
         .await;
     assert!(!r["pareto"].as_array().unwrap().is_empty());
     assert!(r["recommended"]["values"]["s"].as_u64().unwrap() >= 2);
@@ -315,6 +317,129 @@ async fn playback_can_be_controlled() {
     assert!(c.events.has("live_frame") && c.events.has("live_index"));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn playback_goes_to_an_instant_and_stops() {
+    let c = Client::new().await;
+    let wait = |c: &Client| {
+        let hub = c.hub.clone();
+        async move {
+            for _ in 0..200 {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                if !hub.live_status().playing {
+                    break;
+                }
+            }
+            hub.live_status()
+        }
+    };
+    c.call("control_live_playback", json!({"until_sec": 400_000.0})).await;
+    let s = wait(&c).await;
+    assert_eq!((s.time_sec, s.playing), (400_000.0, false));
+    // An earlier instant starts again.
+    c.call("control_live_playback", json!({"until_sec": 3_600.0})).await;
+    assert_eq!(wait(&c).await.time_sec, 3_600.0);
+    assert!(c.call_error("control_live_playback", json!({"until_sec": -1.0})).await.contains("until_sec"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn project_changes_can_be_undone() {
+    let c = Client::new().await;
+    let args = json!({"name": "Hospital", "currency": "$", "calendar": {"start_date": "2027-01-04", "special_days": [{"date": "2027-01-06", "name": "Reyes", "demand": 0.0}]}, "run": {"replications": 12, "auto_warmup": true}});
+    let r = c.call("update_project_settings", args).await;
+    assert_eq!((r["project"]["name"].clone(), r["settings"]["run"]["replications"].clone()), (json!("Hospital"), json!(12)));
+    assert_eq!(r["settings"]["time_unit"], "minutes", "what is not sent does not change");
+    assert!(!c.call_error("update_project_settings", json!({"calendar": {"start_date": "2027-02-30"}})).await.is_empty());
+    assert!(!c.call_error("update_project_settings", json!({"run": {"replications": 0}})).await.is_empty());
+
+    assert!(c.call_error("delete_scenario", json!({"scenario_id": "base"})).await.contains("locked"));
+    c.call("delete_scenario", json!({"scenario_id": "variant-1"})).await;
+    let list = |c: &Client| c.hub.read().unwrap().project.scenarios.len();
+    assert_eq!(list(&c), 1);
+    c.hub.undo_remote().unwrap();
+    assert_eq!(list(&c), 2);
+    c.hub.undo_remote().unwrap();
+    let p = c.hub.read().unwrap().project.clone();
+    let original = build(Template::Clinic, Lang::Es);
+    assert_eq!((p.meta.name, p.settings), (original.meta.name, original.settings));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn notes_organise_the_diagram_without_touching_the_results() {
+    let c = Client::new().await;
+    let short = json!({"scenario_id": "variant-1", "horizon_sec": SHORT.0, "replications": 2, "warmup_sec": 0.0});
+    c.call("run_monte_carlo", short).await;
+    let ops = json!([
+        {"op": "upsert_note", "note": {"id": "", "kind": "frame", "x": 0.0, "y": 0.0, "w": 400.0, "h": 200.0, "text": "Admisión", "color": 2}},
+        {"op": "upsert_note", "note": {"id": "aviso", "kind": "note", "x": 0.0, "y": 300.0, "w": 200.0, "h": 90.0, "text": "Revisar"}}
+    ]);
+    c.call("apply_batch_edits", json!({"scenario_id": "variant-1", "operations": ops})).await;
+    let m = c.call("get_model", json!({"scenario_id": "variant-1"})).await;
+    assert_eq!((m["scenario"]["notes"].as_array().unwrap().len(), m["scenario"]["result_stale"].clone()), (2, json!(false)));
+    c.call("apply_batch_edits", json!({"scenario_id": "variant-1", "operations": [{"op": "delete_note", "id": "aviso"}]})).await;
+    let e = c.call_error("apply_batch_edits", json!({"scenario_id": "variant-1", "operations": [{"op": "upsert_note", "note": {"id": "x", "x": 0.0, "y": 0.0, "w": 1.0, "h": 90.0}}]})).await;
+    assert!(e.contains("size"), "{e}");
+    c.hub.undo_remote().unwrap();
+    assert_eq!(c.call("get_model", json!({"scenario_id": "variant-1"})).await["scenario"]["notes"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn analyses_are_available() {
+    let c = Client::new().await;
+    // Exponential times: the quantiles of the distribution itself.
+    let samples: Vec<f64> = (0..400).map(|i| -300.0 * (1.0 - (f64::from(i) + 0.5) / 400.0).ln()).collect();
+    let r = c.call("fit_distribution", json!({"samples": samples})).await;
+    let list = r["candidates"].as_array().unwrap();
+    let of = |kind: &str| list.iter().find(|x| x["distribution"]["type"] == kind).unwrap()["verdict"].clone();
+    assert_eq!((of("exponential"), of("uniform")), (json!("compatible"), json!("rejected")));
+    assert!(list.iter().all(|x| x.get("density").is_none()), "without chart data");
+    assert!(!c.call_error("fit_distribution", json!({"samples": [1.0]})).await.is_empty());
+
+    let r = c.call("queue_calculator", json!({"model": "m_mc", "arrivals_per_hour": 50.0, "service_mean_sec": 60.0, "servers": 1, "target_wait_sec": 60.0, "target_level_pct": 90.0})).await;
+    assert!((r["wait_mean_sec"].as_f64().unwrap() - 300.0).abs() < 0.1, "{r}");
+    assert!(r["servers_needed"].as_u64().unwrap() >= 2, "{r}");
+    let r = c.call("check_queueing_theory", json!({"scenario_id": "base"})).await;
+    assert!(r["found"].is_null() && !r["obstacles"].as_array().unwrap().is_empty());
+
+    let run = json!({"horizon_sec": SHORT.0, "replications": 4, "warmup_sec": 0.0});
+    let args = json!({"scenario_id": "base", "parameters": [{"factor": "arrivals", "low": 0.8, "high": 1.2}], "kpis": ["wait_mean"], "run": run});
+    let r = c.call("analyze_sensitivity", args).await;
+    let points = r["points"].as_array().unwrap();
+    let change = |i: usize| points[i]["changes"]["wait_mean"]["mean"].as_f64().unwrap();
+    assert!(points.len() == 2 && change(0) < 0.0 && change(1) > 0.0, "{r}");
+    assert!(c.call_error("analyze_sensitivity", json!({"parameters": [], "run": run})).await.contains("parameter"));
+
+    let node = c.hub.read().unwrap().project.scenarios[0].nodes.iter().find(|n| matches!(n.kind, flowaxis_core::NodeKind::Server(_))).unwrap().id.clone();
+    let args = json!({"scenario_id": "base", "node_id": node, "target_wait_sec": 900.0, "target_level_pct": 80.0, "block_hours": 4, "max_units": 12, "run": {"horizon_sec": 604_800.0, "replications": 3}, "apply_as": "Turnos"});
+    let r = c.call("size_shifts", args).await;
+    assert_eq!(r["units"].as_array().unwrap().len(), 168);
+    let created = r["created_scenario"].as_str().unwrap().to_string();
+    assert_eq!(c.hub.read().unwrap().project.active_scenario, created);
+    assert!(c.base_unchanged());
+
+    assert!(c.call_error("get_results_table", json!({})).await.contains("run_monte_carlo"));
+    let mut args = run.clone();
+    args["scenario_id"] = json!("base");
+    args["precision"] = json!({"kpi": "throughput_per_hour", "relative_pct": 50.0, "max_replications": 8});
+    c.call("run_monte_carlo", args).await;
+    let all = c.call("get_results_table", json!({})).await;
+    let system = c.call("get_results_table", json!({"scenario_ids": ["base"], "system_only": true})).await;
+    let len = |v: &Value| v["rows"].as_array().unwrap().len();
+    assert!(len(&all) > len(&system) && len(&system) > 10);
+    assert_eq!(system["columns"].as_array().unwrap().len(), system["rows"][0].as_array().unwrap().len());
+    let csv = c.call("get_results_table", json!({"format": "csv"})).await;
+    assert_eq!(csv["csv"].as_str().unwrap().lines().count(), len(&all) + 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_project_is_only_saved_where_the_user_chose() {
+    let c = Client::new().await;
+    assert!(c.call_error("save_project", json!({})).await.contains("never been saved"));
+    // There is no way to give a path.
+    let tools = c.rpc("tools/list", json!({})).await;
+    let save = tools["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "save_project").unwrap();
+    assert!(save["inputSchema"].get("properties").is_none_or(|p| p.as_object().unwrap().is_empty()), "{save}");
+}
+
 /// Sends messages through a bridge and returns the answers by id.
 async fn through_bridge(port: u16, messages: &[Value]) -> Vec<Value> {
     let factory = Box::new(|| Hub::new(build(Template::Factory, Lang::En), Arc::new(Recorder::default())));
@@ -344,7 +469,7 @@ async fn bridge_reaches_the_open_window() {
     let c = Client::new().await;
     let r = through_bridge(c.endpoint.address.port(), &session()).await;
     assert_eq!(r.len(), 4, "{r:?}");
-    assert_eq!(r[1]["result"]["tools"].as_array().unwrap().len(), 16);
+    assert_eq!(r[1]["result"]["tools"].as_array().unwrap().len(), 25);
     assert_eq!(r[2]["result"]["structuredContent"]["project"]["name"], "Clínica / Urgencias");
     assert!(r[3]["error"]["code"].is_i64());
 }

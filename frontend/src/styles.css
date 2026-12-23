@@ -143,7 +143,10 @@ dd {
   margin: 0;
   padding: 0;
 }
-ul {
+ul,
+ol {
+  margin: 0;
+  padding: 0;
   list-style: none;
 }
 code,
@@ -350,6 +353,15 @@ main {
   font-family: var(--mono);
   font-size: 12px;
   white-space: nowrap;
+}
+.clock button {
+  padding: 3px 5px;
+  margin: 0 -5px;
+  border-radius: 4px;
+  font: inherit;
+}
+.clock button:enabled:hover {
+  background: var(--hover);
 }
 .clock em {
   font: 500 10.5px var(--font);
@@ -1511,7 +1523,7 @@ i.bad {
   inset: 0;
   overflow: hidden;
 }
-.studio canvas {
+.studio > canvas {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -1581,14 +1593,254 @@ i.bad {
 .heat-scale i:not(:first-child) {
   margin-left: 6px;
 }
-.categories {
+.canvas-corner {
   position: absolute;
   right: 18px;
   bottom: 12px;
+  /* Everything stays clear of the warning at the top. */
+  max-height: calc(100% - 76px);
+  max-width: 46%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  pointer-events: none;
+}
+.canvas-corner > * {
+  pointer-events: auto;
+}
+.minimap {
+  flex: none;
+  cursor: pointer;
+  touch-action: none;
+}
+.follow {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 232px;
+  min-height: 90px;
+  background: var(--raised);
+  padding: 8px 10px 10px;
+  font-size: 11.5px;
+}
+/* A low window has no room for both. */
+@media (max-height: 780px) {
+  .follow + .minimap {
+    display: none;
+  }
+  .follow {
+    width: 204px;
+  }
+  .follow ol {
+    max-height: 62px;
+  }
+}
+.follow header {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.follow header i {
+  width: 9px;
+  height: 9px;
+  flex: none;
+  border-radius: 50%;
+}
+.follow header strong {
+  flex: 1;
+}
+.follow dl {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 3px 10px;
+}
+.follow dt {
+  color: var(--text-2);
+}
+.follow dd {
+  max-width: 130px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+  font: 600 11px var(--mono);
+}
+.follow ol {
+  min-height: 24px;
+  max-height: 104px;
+  overflow-y: auto;
+  border-top: 1px solid var(--line);
+  padding-top: 5px;
+}
+.follow li button {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 2px 4px;
+  border-radius: 3px;
+  color: var(--text-2);
+  text-align: left;
+}
+.follow li button:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.follow li span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.follow time {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+.entities {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.entities button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  color: var(--text-2);
+  font: 500 11px var(--mono);
+}
+.entities button:hover {
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+.entities button.active {
+  border-color: var(--accent-hi);
+  color: var(--text);
+}
+.entities i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+.arrangement {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+.arrangement > div {
+  display: flex;
+  gap: 2px;
+}
+.note-colors {
+  display: flex;
+  gap: 9px;
+  padding: 2px;
+}
+.note-colors button {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+}
+.note-colors button.active {
+  box-shadow: 0 0 0 2px var(--panel), 0 0 0 4px var(--accent-hi);
+}
+.outline button.quiet {
+  color: var(--text-3);
+}
+.explain {
+  cursor: help;
+  text-decoration: underline dotted color-mix(in srgb, currentColor 45%, transparent);
+  text-underline-offset: 3px;
+  border-radius: 2px;
+}
+.explanation {
+  position: fixed;
+  z-index: 60;
+  padding: 8px 10px;
+  background: var(--raised);
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  box-shadow: var(--shadow);
+  color: var(--text);
+  font: 400 12px/1.45 var(--font);
+  text-align: left;
+  white-space: normal;
+  pointer-events: none;
+}
+.guide {
+  display: grid;
+  gap: 12px;
+  margin-top: 12px;
+  counter-reset: step;
+}
+.guide li {
+  position: relative;
+  padding-left: 32px;
+}
+.guide li::before {
+  counter-increment: step;
+  content: counter(step);
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--on-accent);
+  font: 600 11px/20px var(--font);
+  text-align: center;
+}
+.guide p {
+  margin-top: 2px;
+  color: var(--text-2);
+}
+.tour {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+}
+.tour-hole {
+  position: absolute;
+  border-radius: 7px;
+  border: 1.5px solid var(--accent-hi);
+  box-shadow: 0 0 0 9999px rgb(0 0 0 / 0.5);
+  transition: all 0.18s ease;
+}
+.tour-card {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 14px;
+  background: var(--panel);
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  box-shadow: var(--shadow);
+}
+.tour-card small {
+  color: var(--text-3);
+}
+.tour-card strong {
+  font-size: 14px;
+}
+.tour-card p {
+  color: var(--text-2);
+  line-height: 1.5;
+}
+.tour-card footer {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+.categories {
   display: flex;
   flex-wrap: wrap;
   gap: 4px 12px;
-  max-width: 42%;
   padding: 6px 10px;
   color: var(--text-2);
   font-size: 11px;
@@ -3010,10 +3262,11 @@ textarea:focus {
 .palette-group .palette button {
   flex-direction: row;
   justify-content: flex-start;
-  gap: 7px;
+  gap: 6px;
   height: 28px;
   min-width: 0;
-  padding: 0 8px;
+  padding: 0 6px 0 7px;
+  font-size: 11.5px;
 }
 .palette-group + .palette-group {
   margin-top: 3px;

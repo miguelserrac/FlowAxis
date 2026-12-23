@@ -193,7 +193,7 @@ pub fn diagnose(sc: &Scenario, m: &CompiledModel, stats: &[NodeStats]) -> Vec<Bo
 
 /// What makes the entities of a node wait: the stations after it and the pools
 /// that they need to go on, looking through blocks that take no time.
-fn drains(m: &CompiledModel, sc: &Scenario, node: u32) -> Vec<usize> {
+pub(crate) fn drains(m: &CompiledModel, sc: &Scenario, node: u32) -> Vec<usize> {
     let mut out: Vec<usize> = Vec::new();
     let mut seen = vec![node];
     let mut stack = vec![node];

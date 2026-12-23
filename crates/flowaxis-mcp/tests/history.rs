@@ -29,7 +29,7 @@ fn scenario(h: &Hub, id: &str) -> Scenario {
 fn ui_edit(h: &Hub, id: &str, merge: Option<&str>, f: impl FnOnce(&mut Scenario)) {
     let mut s = scenario(h, id);
     f(&mut s);
-    h.update_scenario(id, s.nodes, s.edges, s.schedules, merge.map(Into::into)).unwrap();
+    h.update_scenario(id, s.nodes, s.edges, s.schedules, s.notes, merge.map(Into::into)).unwrap();
 }
 fn short() -> RunConfig {
     RunConfig { horizon_sec: 20.0 * HOUR, warmup_sec: 0.0, replications: 3, seed: 1, ..Default::default() }
@@ -50,7 +50,7 @@ fn every_kind_of_change_can_be_undone_and_redone() {
     let mut settings = content(&h).settings;
     settings.currency = "$".into();
     settings.calendar.start_day = 3;
-    h.update_meta(ProjectMeta { name: "Renamed".into(), ..Default::default() }, settings).unwrap();
+    h.update_meta(ProjectMeta { name: "Renamed".into(), ..Default::default() }, settings, Origin::Ui).unwrap();
     snap(&h, &mut states);
     h.set_scenario_info(&id, Some("Other".into()), Some(true)).unwrap();
     snap(&h, &mut states);
@@ -113,7 +113,7 @@ fn rejected_changes_leave_no_trace() {
     let h = hub();
     let v = h.view().unwrap();
     assert!(h.delete_scenario("base", Origin::Ui).is_err(), "locked");
-    assert!(h.update_scenario("base", vec![], vec![], vec![], None).is_err());
+    assert!(h.update_scenario("base", vec![], vec![], vec![], vec![], None).is_err());
     assert!(h.set_scenario_info("base", Some(v.project.scenarios[1].name.clone()), None).is_err());
     let w = h.view().unwrap();
     assert_eq!((v.revision, v.status, v.project), (w.revision, w.status, w.project));
@@ -208,7 +208,7 @@ fn analyses_travel_with_the_document_and_know_when_they_are_old() {
     let p = h.view().unwrap().project;
     let mut settings = p.settings;
     settings.calendar.start_day = 5;
-    h.update_meta(p.meta, settings).unwrap();
+    h.update_meta(p.meta, settings, Origin::Ui).unwrap();
     let (c, o) = studies();
     assert!(c.stale && o.stale && scenario(&h, "base").result_stale);
     h.undo().unwrap();
@@ -261,7 +261,7 @@ fn a_shift_proposal_becomes_a_scenario() {
     assert_eq!(stale(), (false, false));
     let mut settings = h.view().unwrap().project.settings;
     settings.calendar.start_day = 5;
-    h.update_meta(h.view().unwrap().project.meta, settings).unwrap();
+    h.update_meta(h.view().unwrap().project.meta, settings, Origin::Ui).unwrap();
     assert_eq!(stale(), (true, true));
 }
 

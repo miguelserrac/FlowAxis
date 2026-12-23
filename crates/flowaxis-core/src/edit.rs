@@ -27,6 +27,9 @@ pub enum EditOp {
     /// Creates or replaces a weekly schedule (168 or 24 hourly values).
     UpsertSchedule { schedule: Schedule },
     DeleteSchedule { id: String },
+    /// Creates or replaces a frame or a note. `id` may be empty.
+    UpsertNote { note: Annotation },
+    DeleteNote { id: String },
 }
 
 /// Identifiers changed by a batch, used to highlight them on screen.
@@ -40,7 +43,7 @@ pub struct Touched {
 pub fn fresh_id(sc: &Scenario, prefix: &str) -> String {
     (1..)
         .map(|i| format!("{prefix}{i}"))
-        .find(|id| sc.node(id).is_none() && sc.schedule(id).is_none() && !sc.edges.iter().any(|e| &e.id == id))
+        .find(|id| sc.node(id).is_none() && sc.schedule(id).is_none() && !sc.edges.iter().any(|e| &e.id == id) && !sc.notes.iter().any(|n| &n.id == id))
         .unwrap_or_else(|| prefix.to_string())
 }
 
@@ -159,6 +162,22 @@ fn apply(s: &mut Scenario, op: &EditOp, touched: &mut Touched) -> Result<(), Str
                 return Err(format!("unknown schedule `{id}`"));
             }
             s.schedules.retain(|x| &x.id != id);
+        }
+        EditOp::UpsertNote { note } => {
+            let mut n = note.clone();
+            if n.id.is_empty() {
+                n.id = fresh_id(s, "note");
+            }
+            match s.notes.iter_mut().find(|x| x.id == n.id) {
+                Some(o) => *o = n,
+                None => s.notes.push(n),
+            }
+        }
+        EditOp::DeleteNote { id } => {
+            if !s.notes.iter().any(|n| &n.id == id) {
+                return Err(format!("unknown note `{id}`"));
+            }
+            s.notes.retain(|n| &n.id != id);
         }
     }
     Ok(())

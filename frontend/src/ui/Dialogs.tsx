@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
 import { COMMAND_IDS, COMMANDS, type CommandId } from "../lib/commands";
-import { useFormat } from "../lib/format";
+import { clockText, dateOf, dayAndHour, instantOf, useFormat } from "../lib/format";
 import { useT } from "../lib/i18n";
 import { ipc } from "../lib/ipc";
-import { closeDialog, manage, resolveLocked, resolveRecovery, restoreVersion, saveProject, store, toast, updateSettings, useApp, useScenario, type Dialog } from "../lib/store";
+import { hud } from "../lib/live";
+import { closeDialog, liveControl, manage, resolveLocked, resolveRecovery, restoreVersion, saveProject, store, toast, updateSettings, useApp, useScenario, type Dialog } from "../lib/store";
 import type { ScenarioChange, TemplateInfo, TimeUnit, Version } from "../lib/types";
 import { DiffList } from "../views/Compare";
 import { ago } from "../views/Home";
-import { Button, cx, Field, Modal, Select, TextInput } from "./controls";
+import { Button, cx, Field, Modal, NumberInput, Select, TextInput } from "./controls";
+import { QuickGuide } from "./Guide";
 import { Icon, Logo } from "./icons";
 import { ImportCsv, ImportScenarios } from "./Import";
 
@@ -32,6 +34,10 @@ export function Dialogs() {
       return <ImportCsv key={dialog.preview.name} kind={dialog.kind} preview={dialog.preview} />;
     case "import_scenarios":
       return <ImportScenarios offers={dialog.offers} />;
+    case "guide":
+      return <QuickGuide />;
+    case "goto":
+      return <GoTo />;
     case "shortcuts":
       return <Shortcuts />;
     case "about":
@@ -333,6 +339,83 @@ function Template({ template }: { template?: TemplateInfo }) {
   );
 }
 
+const DAY_MS = 86_400_000;
+
+/** Advances the playback without animation until a chosen instant. */
+function GoTo() {
+  const t = useT();
+  const lang = useApp((s) => s.prefs.lang);
+  const settings = useApp((s) => s.project?.settings);
+  const [now] = useState(() => hud.get().time);
+  const [target, setTarget] = useState<{ day: number; hour: number } | null>(null);
+  if (!settings) return null;
+  const cal = settings.calendar;
+  const first = cal.enabled ? dateOf(cal.start_date) : null;
+  // The next full hour is a sensible first proposal.
+  const [today, hourNow] = dayAndHour(now, cal);
+  const next = Math.floor(hourNow) + 1;
+  const { day, hour } = target ?? (next < 24 ? { day: today, hour: next } : { day: today + 1, hour: 0 });
+  const at = instantOf(day, hour, cal);
+  const end = settings.run.horizon_sec;
+  const time = `${String(Math.floor(hour)).padStart(2, "0")}:${String(Math.round((hour % 1) * 60)).padStart(2, "0")}`;
+  const go = () => {
+    closeDialog();
+    liveControl({ until: at });
+  };
+  const readTime = (v: string) => {
+    const [h, m] = v.split(":").map(Number);
+    if (Number.isFinite(h + m)) setTarget({ day, hour: h + m / 60 });
+  };
+  return (
+    <Modal
+      title={t("cmd.goto")}
+      onClose={closeDialog}
+      actions={
+        <>
+          <Cancel />
+          <Button icon="play" kind="primary" onClick={go}>
+            {t("goto.run")}
+          </Button>
+        </>
+      }
+    >
+      <div className="form">
+        <p>{t("goto.text")}</p>
+        <div className="grid-2">
+          {first === null ? (
+            <Field label={t("clock.day")}>
+              <NumberInput integer min={1} max={3650} value={day} onChange={(d) => setTarget({ day: d, hour })} />
+            </Field>
+          ) : (
+            <Field label={t("goto.date")}>
+              <span className="input">
+                <input
+                  type="date"
+                  min={new Date(first).toISOString().slice(0, 10)}
+                  value={new Date(first + (day - 1) * DAY_MS).toISOString().slice(0, 10)}
+                  onChange={(e) => {
+                    const d = dateOf(e.target.value);
+                    if (d !== null && d >= first) setTarget({ day: Math.round((d - first) / DAY_MS) + 1, hour });
+                  }}
+                />
+              </span>
+            </Field>
+          )}
+          <Field label={t("goto.time")}>
+            <span className="input">
+              <input type="time" value={time} onChange={(e) => readTime(e.target.value)} onKeyDown={(e) => e.key === "Enter" && go()} />
+            </span>
+          </Field>
+        </div>
+        <p className="note">
+          {t(at < now ? "goto.back" : "goto.preview", { at: clockText(at, cal, lang) })}
+          {at > end && ` ${t("goto.beyond")}`}
+        </p>
+      </div>
+    </Modal>
+  );
+}
+
 const GROUPS = ["file", "edit", "view", "sim", "help"] as const;
 
 function Shortcuts() {
@@ -357,7 +440,7 @@ function Shortcuts() {
         ))}
         <section>
           <h3>{t("group.canvas")}</h3>
-          {(["wheel", "pan", "nudge", "add", "menu", "alt"] as const).map((k) => (
+          {(["wheel", "pan", "nudge", "add", "menu", "follow", "alt"] as const).map((k) => (
             <div key={k}>
               <span>{t(`canvas.${k}`)}</span>
               <kbd>{t(`canvas.${k}_keys`)}</kbd>

@@ -89,6 +89,9 @@ pub fn validate_structure(sc: &Scenario) -> Vec<Issue> {
     v
 }
 
+/// Longest text of a note, in bytes.
+const MAX_NOTE: usize = 8_000;
+
 /// Full validation: structure, connectivity and suspicious settings.
 pub fn validate(sc: &Scenario) -> Vec<Issue> {
     let mut r = Report::default();
@@ -124,6 +127,22 @@ pub fn validate(sc: &Scenario) -> Vec<Issue> {
                 None,
                 Some(&s.name),
                 format!("schedule `{}` needs a unique id and 168 valid hourly values", s.name),
+            );
+        }
+    }
+
+    let mut notes = HashSet::new();
+    for n in &sc.notes {
+        let sized = [n.w, n.h].iter().all(|v| (20.0..=100_000.0).contains(v)) && n.x.is_finite() && n.y.is_finite();
+        if n.id.is_empty() || !notes.insert(n.id.as_str()) || !sized || n.text.len() > MAX_NOTE || n.color > 6 {
+            let title: String = n.text.chars().take(40).collect();
+            r.push(
+                Severity::Error,
+                true,
+                "invalid_note",
+                None,
+                Some(&title),
+                format!("frame or note `{}` needs a unique id, a size from 20 to 100000, a color from 0 to 6 and at most {MAX_NOTE} bytes of text", n.id),
             );
         }
     }

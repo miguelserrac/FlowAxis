@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { execute } from "../lib/commands";
 import { clockText } from "../lib/format";
 import { useT } from "../lib/i18n";
 import { useHud } from "../lib/live";
@@ -78,14 +79,18 @@ function Clock() {
   const time = useHud((s) => s.time);
   const warm = useHud((s) => s.warm);
   const ready = useHud((s) => s.ready);
+  const until = useHud((s) => s.until);
   const lang = useApp((s) => s.prefs.lang);
   const settings = useApp((s) => s.project?.settings);
   if (!settings) return null;
   const left = settings.run.warmup_sec > 0 ? Math.min(1, time / settings.run.warmup_sec) : 1;
   return (
-    <span className="clock" title={ready && !warm ? t("live.warmup_hint") : undefined}>
-      <time>{clockText(time, settings.calendar, lang)}</time>
-      {ready && !warm && <em>{t("live.warmup", { n: Math.floor(left * 100) })}</em>}
+    <span className="clock">
+      <button type="button" disabled={!ready} title={t("live.goto_hint")} onClick={() => execute("sim.goto")}>
+        <time>{clockText(time, settings.calendar, lang)}</time>
+      </button>
+      {until !== null && <em title={clockText(until, settings.calendar, lang)}>{t("live.until")}</em>}
+      {ready && !warm && until === null && <em title={t("live.warmup_hint")}>{t("live.warmup", { n: Math.floor(left * 100) })}</em>}
     </span>
   );
 }

@@ -1,9 +1,9 @@
 //! Interactive playback: advances one engine in step with the screen and
 //! summarises its state in compact frames.
 
-use crate::compile::{CKind, CompiledModel};
-use crate::engine::{Engine, EngineOptions, C};
-use crate::model::{Calendar, Scenario};
+use crate::compile::{AttrVal, CKind, CompiledModel};
+use crate::engine::{Doing, Engine, EngineOptions, C};
+use crate::model::{AttrValue, Calendar, Scenario};
 use crate::monte_carlo::{system_kpis, KPIS};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -35,8 +35,35 @@ pub struct NodeFrame {
     pub l: u64,
     /// Mean wait in seconds.
     pub w: f32,
-    /// Category of the first entities, for the queue tokens.
-    pub t: Vec<u16>,
+    /// Category and identifier of the first entities, for the tokens.
+    pub t: Vec<(u16, u32)>,
+}
+
+/// Entity followed on screen.
+#[derive(Debug, Clone, Serialize)]
+pub struct FollowFrame {
+    pub id: u32,
+    pub created_at: f64,
+    /// `[instant, node]` of the latest steps.
+    pub route: Vec<(f64, u32)>,
+    /// When it left the system or joined another entity.
+    pub left: Option<f64>,
+    /// Missing once it has left.
+    pub now: Option<FollowState>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FollowState {
+    pub node: u32,
+    pub doing: Doing,
+    pub category: u16,
+    pub priority: i32,
+    pub waited: f64,
+    pub worked: f64,
+    pub attributes: Vec<(String, AttrValue)>,
+    /// `[pool, units]` that it keeps.
+    pub held: Vec<(u32, u32)>,
+    pub group: u32,
 }
 
 /// System indicators of the live view.
@@ -70,9 +97,14 @@ pub struct StateFrame {
     /// Blocks that wait for each other and will never move again.
     pub deadlock: Option<Vec<u32>>,
     pub nodes: Vec<NodeFrame>,
-    /// `[edge, category, priority, step]`; `step` orders the segments of a path
-    /// that crosses routers.
-    pub moves: Vec<[i32; 4]>,
+    /// `[edge, category, priority, step, entity]`; `step` orders the segments of
+    /// a path that crosses routers.
+    pub moves: Vec<[i64; 5]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follow: Option<FollowFrame>,
+    /// Instant at which the playback will stop by itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub until: Option<f64>,
     pub kpis: LiveKpis,
 }
 
@@ -110,6 +142,35 @@ impl LiveSim {
         let n = m.nodes.len();
         let engine = Engine::new(m, &EngineOptions { seed, replica: 0, warmup_sec: warmup, trace_moves: MOVES, ..Default::default() });
         Ok(Self { engine, index, heat: vec![0.0; n], last: vec![[0.0; 3]; n], last_time: 0.0, paths: HashMap::new(), smoothing })
+    }
+    /// Follows an entity by its identifier, or none.
+    pub fn follow(&mut self, id: Option<u32>) -> bool {
+        self.engine.follow(id)
+    }
+    fn follow_frame(&self) -> Option<FollowFrame> {
+        let t = self.engine.trail()?;
+        let m = self.engine.model();
+        let name = |v: &AttrVal| match v {
+            AttrVal::Num(x) => AttrValue::Number(*x),
+            AttrVal::Sym(s) => AttrValue::Text(m.symbols.get(*s as usize).cloned().unwrap_or_default()),
+        };
+        Some(FollowFrame {
+            id: t.id,
+            created_at: t.created_at,
+            route: t.route.iter().copied().collect(),
+            left: t.left,
+            now: self.engine.followed().map(|f| FollowState {
+                node: f.node,
+                doing: f.doing,
+                category: f.category,
+                priority: f.priority,
+                waited: f.waited,
+                worked: f.worked,
+                attributes: f.attrs.iter().map(|(k, v)| (m.attributes.get(*k as usize).cloned().unwrap_or_default(), name(v))).collect(),
+                held: f.held,
+                group: f.group,
+            }),
+        })
     }
     pub fn index(&self) -> &LiveIndex {
         &self.index
@@ -219,7 +280,7 @@ impl LiveSim {
         let mut moves = Vec::new();
         for mv in self.engine.take_moves() {
             for (step, e) in self.path(mv.from, mv.to).iter().enumerate() {
-                moves.push([*e as i32, i32::from(mv.category), mv.priority, step as i32]);
+                moves.push([i64::from(*e), i64::from(mv.category), i64::from(mv.priority), step as i64, i64::from(mv.entity)]);
             }
         }
         let k = system_kpis(&m, &self.engine);
@@ -236,6 +297,8 @@ impl LiveSim {
             deadlock: self.engine.deadlock.as_ref().map(|d| d.nodes.clone()),
             nodes,
             moves,
+            follow: self.follow_frame(),
+            until: None,
             kpis: LiveKpis {
                 wip: self.engine.wip(),
                 throughput_per_hour: get("throughput_per_hour").filter(|_| measured),

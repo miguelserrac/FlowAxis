@@ -3,7 +3,7 @@ import { factorsOf, isMultiplier, parseSamples, rangeOf, timeSlots, unitOf, with
 import { createNode } from "../src/lib/model";
 import type { Distribution, Graph, Node, NodeType, Scenario } from "../src/lib/types";
 
-const graph = (...types: NodeType[]) => types.reduce<Graph>((g, type) => ({ ...g, nodes: [...g.nodes, createNode(g, type, type, 0, 0)] }), { nodes: [], edges: [], schedules: [] });
+const graph = (...types: NodeType[]) => types.reduce<Graph>((g, type) => ({ ...g, nodes: [...g.nodes, createNode(g, type, type, 0, 0)] }), { nodes: [], edges: [], schedules: [], notes: [] });
 const scenario = (g: Graph) => ({ id: "s", name: "s", ...g }) as Scenario;
 const patch = (g: Graph, i: number, config: object): Graph => ({ ...g, nodes: g.nodes.map((n, k) => (k === i ? ({ ...n, config: { ...n.config, ...config } } as Node) : n)) });
 

@@ -3,12 +3,13 @@
 // only receives a snapshot about five times per second.
 
 import { createStore, useStore } from "./create";
-import type { LiveIndex, LiveKpis, NodeFrame, StateFrame } from "./types";
+import type { FollowFrame, LiveIndex, LiveKpis, NodeFrame, StateFrame } from "./types";
 
 export interface Particle {
   edge: string;
   category: number;
   priority: number;
+  entity: number;
   start: number;
   duration: number;
 }
@@ -37,8 +38,11 @@ export interface Snapshot {
   ready: boolean;
   kpis: LiveKpis | null;
   nodes: NodeFrame[];
+  follow: FollowFrame | null;
+  /** The playback is on its way to this instant. */
+  until: number | null;
 }
-const EMPTY: Snapshot = { time: 0, playing: false, speed: 5, warm: false, unstable: false, deadlock: null, ready: false, kpis: null, nodes: [] };
+const EMPTY: Snapshot = { time: 0, playing: false, speed: 5, warm: false, unstable: false, deadlock: null, ready: false, kpis: null, nodes: [], follow: null, until: null };
 
 export const hud = createStore<Snapshot>(EMPTY);
 export const useHud = <T>(select: (s: Snapshot) => T): T => useStore(hud, select);
@@ -50,7 +54,8 @@ export const useNodeFrame = (id: string): NodeFrame | null =>
   });
 
 const TREND = 240;
-/** WIP (key "") and queue lengths of the last snapshots, kept across views. */
+/** Entities inside the system (key "") and inside each block in the last
+ * snapshots, kept across views. */
 const trends = new Map<string, number[]>();
 export const trendOf = (id: string): number[] => trends.get(id) ?? [];
 let trendTime = -1;
@@ -66,7 +71,7 @@ function recordTrends(f: StateFrame) {
     trends.set(id, t);
   };
   push("", f.kpis.wip);
-  live.nodeAt.forEach((i, id) => push(id, f.nodes[i]?.q ?? 0));
+  live.nodeAt.forEach((i, id) => push(id, (f.nodes[i]?.q ?? 0) + (f.nodes[i]?.b ?? 0)));
 }
 
 /** Called when something outside React needs to be drawn. */
@@ -94,6 +99,8 @@ function publish() {
     ready: true,
     kpis: f.kpis,
     nodes: f.nodes,
+    follow: f.follow ?? null,
+    until: f.until ?? null,
   });
 }
 
@@ -125,12 +132,12 @@ export function onFrame(f: StateFrame) {
   // Fast playback needs shorter trips to stay readable.
   const duration = f.speed === 0 ? 260 : Math.max(280, 900 / Math.sqrt(Math.max(1, f.speed / 5)));
   const limit = f.speed === 0 || f.speed >= 100 ? MAX_FAST_PARTICLES : MAX_PARTICLES;
-  for (const [edge, category, priority, step] of f.moves) {
+  for (const [edge, category, priority, step, entity] of f.moves) {
     if (live.particles.length >= limit) break;
     const id = index.edges[edge];
     // Entities of the same frame are spread to look like a flow.
     const jitter = f.moves.length > 1 ? Math.random() * 40 : 0;
-    if (id) live.particles.push({ edge: id, category, priority, start: now + jitter + step * duration, duration });
+    if (id) live.particles.push({ edge: id, category, priority, entity, start: now + jitter + step * duration, duration });
   }
   if (wasPlaying !== f.playing || restarted || now - publishedAt >= 200) {
     if (timer) clearTimeout(timer);

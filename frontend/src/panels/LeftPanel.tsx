@@ -3,9 +3,9 @@ import { useFormat } from "../lib/format";
 import { useT } from "../lib/i18n";
 import { NODE_GROUPS } from "../lib/model";
 import { cloneScenario, deleteScenario, selectScenario, setScenarioInfo, useApp, useScenario } from "../lib/store";
-import type { NodeType, Scenario } from "../lib/types";
-import { reveal } from "../studio/actions";
-import { palettePick } from "../studio/palette";
+import type { Scenario } from "../lib/types";
+import { reveal, revealNote } from "../studio/actions";
+import { palettePick, type Item } from "../studio/palette";
 import { Button, cx, Section, TextInput } from "../ui/controls";
 import { rank } from "../ui/Finder";
 import { Icon } from "../ui/icons";
@@ -42,12 +42,14 @@ function SearchBox({ value, onChange, label }: { value: string; onChange: (v: st
   );
 }
 
+const PALETTE = [...NODE_GROUPS, { id: "organize", types: ["frame", "note"] }] as const;
+
 /** Blocks by category. */
 function Palette() {
   const t = useT();
   const [query, setQuery] = useState("");
-  const shown = (types: readonly NodeType[]) => types.filter((n) => rank(`${t(`node.${n}`)} ${t(`node.${n}_text`)}`, query) < Infinity);
-  const groups = NODE_GROUPS.map((g) => ({ ...g, types: shown(g.types) })).filter((g) => g.types.length);
+  const shown = (types: readonly Item[]) => types.filter((n) => rank(`${t(`node.${n}`)} ${t(`node.${n}_text`)}`, query) < Infinity);
+  const groups = PALETTE.map((g) => ({ ...g, types: shown(g.types) })).filter((g) => g.types.length);
   return (
     <Section title={t("left.blocks")}>
       <SearchBox value={query} onChange={setQuery} label={t("left.search_blocks")} />
@@ -69,11 +71,14 @@ function Palette() {
 /** Every block of the model, to jump to it. */
 function Outline() {
   const t = useT();
-  const nodes = useScenario()?.nodes;
+  const scenario = useScenario();
+  const nodes = scenario?.nodes;
   const selected = useApp((s) => s.selection.nodes);
+  const chosen = useApp((s) => s.selection.notes);
   const issues = useApp((s) => s.issues);
   const [query, setQuery] = useState("");
   const list = (nodes ?? []).filter((n) => rank(`${n.name} ${t(`node.${n.type}`)}`, query) < Infinity);
+  const notes = (scenario?.notes ?? []).filter((n) => rank(`${n.text} ${t(`node.${n.kind}`)}`, query) < Infinity);
   return (
     <Section title={t("left.outline")}>
       {(nodes?.length ?? 0) > 12 && <SearchBox value={query} onChange={setQuery} label={t("finder.blocks")} />}
@@ -90,13 +95,21 @@ function Outline() {
             </li>
           );
         })}
+        {notes.map((n) => (
+          <li key={`note:${n.id}`}>
+            <button type="button" className={cx("quiet", chosen?.includes(n.id) && "active")} title={`${n.text} · ${t(`node.${n.kind}`)}`} onClick={() => revealNote(n.id)}>
+              <Icon name={n.kind} size={14} />
+              <span>{n.text.split("\n")[0] || t(`node.${n.kind}`)}</span>
+            </button>
+          </li>
+        ))}
       </ul>
       {!nodes?.length && <p className="note">{t("left.no_blocks")}</p>}
     </Section>
   );
 }
 
-function PaletteItem({ type }: { type: NodeType }) {
+function PaletteItem({ type }: { type: Item }) {
   const t = useT();
   const drag = useRef(false);
   return (

@@ -30,10 +30,16 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - The optimiser can also vary the places of a queue and meet several limits at once.
 - Four more templates: call centre, restaurant, appointments and assembly line.
 - Project properties, *Save a copy*, and a `.flowaxis` file dropped on the window opens it.
+- **Organise large models**: frames with a title that move their blocks, notes, align and distribute, guides while dragging, and a map of the diagram.
+- **Follow an entity** with a click during the live simulation: its state, attributes, times and route. *Simulate until* a day and hour (`Ctrl+G`), and a small trend in each block.
+- A short explanation in each indicator, a quick guide, and a first tour that can be skipped.
+- **MCP**: 9 more tools (25 in total) to delete a scenario, change the project settings, fit a distribution to the data sent, analyse the sensitivity, size the shifts, use the queue calculator and its check against the simulation, read the results as a table, and save the project in the path it already has. Every change can be undone.
 - The left panel shows the blocks by category with a search box and an outline of the model.
 
 ### Changed
 - Project files use `schema_version: 2`. Files of 0.1.0 open as always, and a `.v1.bak` copy of the original is kept the first time they are saved.
+- Warnings and errors say what happens, in which block, and how to fix it.
+- Long diagrams open at a size that can be read.
 - Templates live in the start screen and always create a new untitled project.
 
 ### Fixed

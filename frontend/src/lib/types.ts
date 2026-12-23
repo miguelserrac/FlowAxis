@@ -66,6 +66,19 @@ export interface Graph {
   nodes: Node[];
   edges: Edge[];
   schedules: Schedule[];
+  notes: Note[];
+}
+/** Frame or note that organises the diagram without affecting the simulation. */
+export interface Note {
+  id: string;
+  kind: "frame" | "note";
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  text: string;
+  /** Zero is neutral; 1 to 6 follow the colors of the charts. */
+  color: number;
 }
 export interface Schedule {
   id: string;
@@ -595,7 +608,8 @@ export interface NodeFrame {
   n: number;
   l: number;
   w: number;
-  t: number[];
+  /** First entities inside. */
+  t: [category: number, id: number][];
 }
 export interface LiveKpis {
   wip: number;
@@ -621,8 +635,30 @@ export interface StateFrame {
   /** Indices of the blocks that wait for each other forever. */
   deadlock: number[] | null;
   nodes: NodeFrame[];
-  moves: [edge: number, category: number, priority: number, step: number][];
+  moves: [edge: number, category: number, priority: number, step: number, entity: number][];
   kpis: LiveKpis;
+  follow?: FollowFrame;
+  /** Instant at which the playback will stop by itself. */
+  until?: number;
+}
+export type Doing = "waiting" | "waiting_resource" | "setup" | "service" | "stopped" | "interrupted" | "blocked" | "travelling";
+/** Entity followed on screen; blocks and pools are positions in the index. */
+export interface FollowFrame {
+  id: number;
+  created_at: number;
+  route: [time: number, node: number][];
+  left: number | null;
+  now: {
+    node: number;
+    doing: Doing;
+    category: number;
+    priority: number;
+    waited: number;
+    worked: number;
+    attributes: [name: string, value: number | string][];
+    held: [pool: number, units: number][];
+    group: number;
+  } | null;
 }
 export interface LiveIndex {
   epoch: number;
@@ -690,6 +726,10 @@ export interface Preferences {
   right_width: number;
   startup: "home" | "last";
   minimap: boolean;
+  /** Evolution of each block drawn behind its figures. */
+  sparklines: boolean;
+  /** The tour was seen or skipped. */
+  tour_done: boolean;
 }
 export interface McpStatus {
   enabled: boolean;

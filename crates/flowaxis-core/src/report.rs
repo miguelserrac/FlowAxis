@@ -9,7 +9,7 @@ use crate::monte_carlo::{higher_is_better, MonteCarloResult, KPIS};
 use crate::summary::{summarize, Tone};
 use crate::templates::Lang;
 use crate::text::Text;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 
 const BLUE: &str = "#257de0";
@@ -516,7 +516,7 @@ pub fn csv(lang: Lang, rows: &[Vec<Cell>]) -> String {
     out
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Cell {
     Text(String),

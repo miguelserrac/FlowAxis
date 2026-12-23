@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { StatesChart } from "../../charts/analysis";
 import { ChartCard } from "../../charts/plot";
+import { errorText } from "../../lib/errors";
 import { useFormat } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { ipc } from "../../lib/ipc";
@@ -23,6 +24,7 @@ const START: QueueRequest = {
 };
 
 export function Queues({ scenario }: { scenario: Scenario }) {
+  const lang = useApp((s) => s.prefs.lang);
   const t = useT();
   const f = useFormat();
   const [r, setR] = useKept<QueueRequest>("queues", START);
@@ -117,7 +119,7 @@ export function Queues({ scenario }: { scenario: Scenario }) {
         </div>
       </aside>
       <div className="stack">
-        {out.error && <p className="note bad">{out.error}</p>}
+        {out.error && <p className="note bad">{errorText(out.error, lang)}</p>}
         {report && (
           <section className="card detail">
             <header>
@@ -165,6 +167,7 @@ const TIMES: ContrastMetric[] = ["wait_mean_sec"];
 
 /** The open model against the formula that describes it, if there is one. */
 function Contrast({ scenario, onUse }: { scenario: Scenario; onUse: (r: QueueRequest) => void }) {
+  const lang = useApp((s) => s.prefs.lang);
   const t = useT();
   const f = useFormat();
   const settings = useSettings();
@@ -204,7 +207,7 @@ function Contrast({ scenario, onUse }: { scenario: Scenario; onUse: (r: QueueReq
           ))}
         </ul>
       )}
-      {check.error && <p className="note bad padded">{check.error}</p>}
+      {check.error && <p className="note bad padded">{errorText(check.error, lang)}</p>}
       {check.contrast.length > 0 && (
         <>
           <div className="table-scroll">

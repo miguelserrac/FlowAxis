@@ -7,8 +7,8 @@
 
 use crate::compile::*;
 use crate::model::{CompareOp, Discipline, RoutingRule, HOUR, SLOTS};
-use crate::special::norm_ppf;
 use crate::rng::{entity_key, Draw, Lane, Stream};
+use crate::special::norm_ppf;
 use crate::stats::Sketch;
 use ordered_float::OrderedFloat;
 use slab::Slab;
@@ -19,6 +19,8 @@ use std::sync::Arc;
 
 mod audit;
 mod blocks;
+mod follow;
+pub use follow::{Doing, Followed, Trail};
 mod deadlock;
 
 /// Entities alive at which a run is declared unstable and stopped.
@@ -389,6 +391,8 @@ pub struct Engine {
     flexible: bool,
     moves: Vec<Move>,
     move_cap: usize,
+    /// Entity followed by the live view.
+    trail: Option<Box<Trail>>,
 }
 
 impl Engine {
@@ -447,6 +451,7 @@ impl Engine {
             flexible: false,
             moves: Vec::new(),
             move_cap: o.trace_moves,
+            trail: None,
         };
         e.start(o.warmup_sec);
         e
@@ -511,15 +516,24 @@ impl Engine {
             + self.acc.capacity() * size_of::<NodeAcc>()
             + 2 * 1500 * 4
     }
-    /// Categories of the first entities held by a node, for drawing tokens.
-    pub fn tokens(&self, node: u32, max: usize) -> Vec<u16> {
+    /// Category and identifier of the first entities held by a node, for
+    /// drawing tokens.
+    pub fn tokens(&self, node: u32, max: usize) -> Vec<(u16, u32)> {
         let rt = &self.nodes[node as usize];
-        let cat = |e: u32| self.ents[e as usize].category;
+        let token = |e: u32| (self.ents[e as usize].category, self.ents[e as usize].id);
         if rt.channels.is_empty() {
-            rt.queue.iter().take(max).map(|q| cat(q.1)).collect()
-        } else {
-            rt.channels.iter().filter(|c| c.ent != NONE).take(max).map(|c| cat(c.ent)).collect()
+            return rt.queue.iter().take(max).map(|q| token(q.1)).collect();
         }
+        // The same order in which the channels are drawn.
+        let rank = |c: &Channel| match c.phase {
+            _ if c.down => 0,
+            Phase::Blocked => 1,
+            Phase::WaitResource => 2,
+            _ => 3,
+        };
+        let mut list: Vec<&Channel> = rt.channels.iter().filter(|c| c.ent != NONE).collect();
+        list.sort_by_key(|c| rank(c));
+        list.into_iter().take(max).map(|c| token(c.ent)).collect()
     }
 
     /// Closes every time integral at the current instant.
@@ -1160,6 +1174,9 @@ impl Engine {
             if self.moves.len() < self.move_cap {
                 self.moves.push(Move { entity: e.id, from, to: t, category: e.category, priority: e.priority });
             }
+        }
+        if self.trail.is_some() {
+            self.trace_step(ent, t);
         }
         self.acc[t as usize].arrivals += 1;
     }

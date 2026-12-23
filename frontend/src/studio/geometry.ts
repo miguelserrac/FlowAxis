@@ -1,5 +1,5 @@
 import { hasInput, hasOutput } from "../lib/model";
-import type { Edge, Graph, Node } from "../lib/types";
+import type { Edge, Graph, Node, Note } from "../lib/types";
 
 export interface Point {
   x: number;
@@ -52,15 +52,18 @@ export function distanceTo(c: Bezier, p: Point): number {
 export const inside = (r: Rect, p: Point, pad = 0) => p.x >= r.x - pad && p.x <= r.x + r.w + pad && p.y >= r.y - pad && p.y <= r.y + r.h + pad;
 export const overlaps = (a: Rect, b: Rect) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
 
-export function bounds(nodes: Node[]): Rect | null {
-  if (!nodes.length) return null;
-  const rs = nodes.map((n) => rectOf(n));
+export function bounds(nodes: Node[], notes: Note[] = []): Rect | null {
+  if (nodes.length + notes.length === 0) return null;
+  const rs: Rect[] = [...nodes.map((n) => rectOf(n)), ...notes];
   const x = Math.min(...rs.map((r) => r.x));
   const y = Math.min(...rs.map((r) => r.y));
   return { x, y, w: Math.max(...rs.map((r) => r.x + r.w)) - x, h: Math.max(...rs.map((r) => r.y + r.h)) - y };
 }
 
-export type Hit = { type: "port"; id: string } | { type: "node"; id: string } | { type: "edge"; id: string } | null;
+/** The view leaves something out, so a map helps. */
+export const hides = (all: Rect | null, view: Rect) => all !== null && (all.x < view.x || all.y < view.y || all.x + all.w > view.x + view.w || all.y + all.h > view.y + view.h);
+
+export type Hit = { type: "port" | "node" | "edge" | "note"; id: string } | null;
 export function hitTest(g: Graph, curves: Map<string, Bezier>, p: Point, zoom: number): Hit {
   for (let i = g.nodes.length - 1; i >= 0; i--) {
     const n = g.nodes[i];
@@ -78,7 +81,16 @@ export function hitTest(g: Graph, curves: Map<string, Bezier>, p: Point, zoom: n
     const d = c ? distanceTo(c, p) : Infinity;
     if (d < dist) [best, dist] = [e, d];
   }
-  return best ? { type: "edge", id: best.id } : null;
+  if (best) return { type: "edge", id: best.id };
+  const over = (kind: Note["kind"]) => g.notes.findLast((n) => n.kind === kind && inside(n, p, 3 / zoom) && (kind === "note" || !insideFrame(n, p, zoom)));
+  const note = over("note") ?? over("frame");
+  return note ? { type: "note", id: note.id } : null;
+}
+/** The inside of a frame lets the pointer through to select blocks; only its
+ * title and its border can be grabbed. */
+function insideFrame(n: Note, p: Point, zoom: number): boolean {
+  const edge = 6 / zoom;
+  return inside({ x: n.x + edge, y: n.y + Math.max(28, edge), w: n.w - 2 * edge, h: n.h - Math.max(28, edge) - edge }, p);
 }
 /** Node that would receive a connection dropped at `p`. */
 export function dropTarget(g: Graph, p: Point, from: string): Node | null {

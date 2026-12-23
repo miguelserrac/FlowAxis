@@ -3,6 +3,7 @@ import { useT } from "../lib/i18n";
 import { useHud } from "../lib/live";
 import { select, setView, updateSettings, useApp, useScenario } from "../lib/store";
 import type { TimeUnit } from "../lib/types";
+import { Explain, kpiHelp } from "../ui/Explain";
 import { Icon } from "../ui/icons";
 import { issueText } from "../studio/Studio";
 
@@ -37,13 +38,13 @@ export function StatusBar() {
       </span>
       <span className="spacer" />
       <span>
-        WIP <b>{f.int(kpis?.wip)}</b>
+        <Explain text={kpiHelp("wip_mean", t)}>WIP</Explain> <b>{f.int(kpis?.wip)}</b>
       </span>
       <span>
-        {t("kpi.throughput")} <b>{f.num(kpis?.throughput_per_hour)}/h</b>
+        <Explain text={kpiHelp("throughput_per_hour", t)}>{t("kpi.throughput")}</Explain> <b>{f.num(kpis?.throughput_per_hour)}/h</b>
       </span>
       <span>
-        {t("kpi.wait_p95")} <b>{f.dur(kpis?.wait_p95)}</b>
+        <Explain text={kpiHelp("wait_p95", t)}>{t("kpi.wait_p95")}</Explain> <b>{f.dur(kpis?.wait_p95)}</b>
       </span>
       <span title={t("status.memory_hint")}>
         {t("status.memory")} <b>{kpis ? f.bytes(kpis.engine_bytes) : "–"}</b>

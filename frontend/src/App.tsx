@@ -12,6 +12,7 @@ import { Studio } from "./studio/Studio";
 import { cx, isTyping, Resizer } from "./ui/controls";
 import { Dialogs } from "./ui/Dialogs";
 import { Finder } from "./ui/Finder";
+import { Tour } from "./ui/Guide";
 import { Icon, Logo } from "./ui/icons";
 import { Compare } from "./views/Compare";
 import { Home } from "./views/Home";
@@ -92,6 +93,7 @@ function Workbench() {
         </div>
       )}
       <Dialogs />
+      {!home && <Tour />}
       <Toasts />
     </div>
   );
@@ -134,7 +136,7 @@ function Dock({ side }: { side: "left" | "right" }) {
 function useShortcuts() {
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || document.querySelector("dialog[open], .menu")) return;
+      if (e.defaultPrevented || document.querySelector("dialog[open], .menu, .tour")) return;
       const id = commandFor(e, isTyping(e.target));
       if (!id) return;
       e.preventDefault();

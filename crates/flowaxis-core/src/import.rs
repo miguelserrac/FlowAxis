@@ -39,7 +39,7 @@ pub struct Row {
 /// Western Europe.
 pub fn decode(bytes: &[u8]) -> String {
     let wide = |f: fn([u8; 2]) -> u16| {
-        let units: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| f([c[0], c[1]])).collect();
+        let units: Vec<u16> = bytes[2..].as_chunks().0.iter().map(|c| f(*c)).collect();
         String::from_utf16_lossy(&units)
     };
     match bytes {
