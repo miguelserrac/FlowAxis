@@ -153,7 +153,7 @@ fn check(index: u64, rich: bool) -> bool {
         }
     };
     let m = Arc::new(CompiledModel::new(&s, &calendar()).unwrap());
-    let o = EngineOptions { seed: index, replica: 0, warmup_sec: 0.0, series: None, trace_moves: 0 };
+    let o = EngineOptions { seed: index, replica: 0, warmup_sec: 0.0, ..Default::default() };
     let mut e = Engine::new(m.clone(), &o);
     for _ in 0..4_000 {
         if e.stopped() || !e.step(1e9) {

@@ -50,7 +50,7 @@ fn nothing_is_lost_from_format_one() {
 
 #[test]
 fn migrated_models_still_simulate() {
-    let cfg = RunConfig { horizon_sec: 48.0 * HOUR, warmup_sec: 0.0, replications: 3, seed: 7, max_threads: 0 };
+    let cfg = RunConfig { horizon_sec: 48.0 * HOUR, warmup_sec: 0.0, replications: 3, seed: 7, ..Default::default() };
     let mut results = 0;
     for (name, text) in FILES {
         let p = from_json(text).unwrap();

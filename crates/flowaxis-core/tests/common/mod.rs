@@ -69,7 +69,7 @@ pub fn line(src: SourceConfig, q: QueueConfig, srv: ServerConfig) -> Scenario {
     )
 }
 pub fn cfg(horizon_h: f64, warmup_h: f64, replications: u32) -> RunConfig {
-    RunConfig { horizon_sec: horizon_h * HOUR, warmup_sec: warmup_h * HOUR, replications, seed: 12_345, max_threads: 0 }
+    RunConfig { horizon_sec: horizon_h * HOUR, warmup_sec: warmup_h * HOUR, replications, seed: 12_345, ..Default::default() }
 }
 pub fn calendar() -> Calendar {
     Calendar::default()

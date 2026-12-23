@@ -269,41 +269,45 @@ pub struct Totals {
     pub wait: Sketch,
 }
 
-/// Time-bucketed evolution of one replica.
-#[derive(Debug, Clone)]
-pub struct SeriesAcc {
-    width: f64,
-    last: f64,
-    pub wip: Vec<f32>,
-    pub waiting: Vec<f32>,
-    pub done: Vec<u32>,
-    pub wait_sum: Vec<f32>,
+/// Everything accumulated since the beginning, warm-up included. The change
+/// between two instants gives the averages of that interval.
+#[derive(Debug, Clone, Default)]
+pub struct Tally {
+    pub wip: f64,
+    pub waiting: f64,
+    pub completed: u64,
+    pub wait_sum: f64,
+    /// Areas of `Busy`, `Open` and `Waiting` of every node.
+    pub nodes: Vec<[f64; 3]>,
 }
 
-impl SeriesAcc {
-    fn new(total: f64, buckets: usize) -> Self {
-        Self {
-            width: total / buckets as f64,
-            last: 0.0,
-            wip: vec![0.0; buckets],
-            waiting: vec![0.0; buckets],
-            done: vec![0; buckets],
-            wait_sum: vec![0.0; buckets],
-        }
+/// Waits of completed entities by the hour of the week in which they arrived.
+#[derive(Debug, Clone)]
+pub struct WaitMap {
+    pub sum: Box<[f64]>,
+    pub count: Box<[u32]>,
+}
+
+impl Default for WaitMap {
+    fn default() -> Self {
+        Self { sum: vec![0.0; SLOTS].into(), count: vec![0; SLOTS].into() }
     }
-    fn bucket(&self, t: f64) -> usize {
-        ((t / self.width) as usize).min(self.wip.len() - 1)
-    }
-    fn advance(&mut self, now: f64, wip: u32, waiting: u32) {
-        while self.last < now {
-            let b = self.bucket(self.last);
-            let end = if b + 1 == self.wip.len() { now } else { ((b + 1) as f64 * self.width).min(now) };
-            let end = if end <= self.last { now.min(self.last + self.width) } else { end };
-            let f = ((end - self.last) / self.width) as f32;
-            self.wip[b] += f * wip as f32;
-            self.waiting[b] += f * waiting as f32;
-            self.last = end;
-        }
+}
+
+/// Counts how many waits at some nodes stay within a limit, by the hour of the
+/// week in which they started.
+#[derive(Debug, Clone)]
+pub struct Watch {
+    pub nodes: Vec<u32>,
+    pub limit: f64,
+    pub within: Box<[u32]>,
+    pub total: Box<[u32]>,
+    pub wait_sum: Box<[f64]>,
+}
+
+impl Watch {
+    pub fn new(nodes: Vec<u32>, limit: f64) -> Self {
+        Self { nodes, limit, within: vec![0; SLOTS].into(), total: vec![0; SLOTS].into(), wait_sum: vec![0.0; SLOTS].into() }
     }
 }
 
@@ -317,12 +321,14 @@ pub struct Move {
     pub priority: i32,
 }
 
+#[derive(Debug, Clone, Default)]
 pub struct EngineOptions {
     pub seed: u64,
     pub replica: u32,
     pub warmup_sec: f64,
-    /// Total simulated time and number of buckets for the evolution series.
-    pub series: Option<(f64, usize)>,
+    /// Collects the waits by hour of the week.
+    pub wait_map: bool,
+    pub watch: Option<Watch>,
     /// Maximum movements recorded between two calls to `take_moves`.
     pub trace_moves: usize,
 }
@@ -352,7 +358,10 @@ pub struct Engine {
     nodes: Vec<NodeRt>,
     pub acc: Vec<NodeAcc>,
     pub totals: Totals,
-    pub series: Option<SeriesAcc>,
+    /// What was accumulated before the statistics were cleared.
+    before: Tally,
+    pub wait_map: Option<Box<WaitMap>>,
+    pub watch: Option<Box<Watch>>,
     work: VecDeque<Work>,
     /// Requests of the stations. Those of a `seize` are in its own list.
     requests: BTreeSet<Request>,
@@ -417,7 +426,9 @@ impl Engine {
             nodes,
             acc: vec![NodeAcc::default(); count],
             totals: Totals::default(),
-            series: o.series.map(|(total, n)| SeriesAcc::new(total, n)),
+            before: Tally { nodes: vec![[0.0; 3]; count], ..Default::default() },
+            wait_map: o.wait_map.then(Box::default),
+            watch: o.watch.clone().map(Box::new),
             work: VecDeque::new(),
             requests: BTreeSet::new(),
             waiting_total: 0,
@@ -590,17 +601,21 @@ impl Engine {
             self.totals.waiting_area += dt * f64::from(self.waiting_total);
             self.totals.wip_last = t;
         }
-        if let Some(s) = &mut self.series {
-            s.advance(t, wip, self.waiting_total);
-        }
         self.now = t;
     }
 
-    /// Extends the evolution of a frozen network up to `t`: nothing moves.
-    pub fn freeze_series(&mut self, t: f64) {
-        let wip = self.wip();
-        if let Some(s) = &mut self.series {
-            s.advance(t, wip, self.waiting_total);
+    /// Accumulated state at `t`, which must not be earlier than the clock. A
+    /// run that stopped before keeps its last state until then.
+    pub fn tally(&self, t: f64) -> Tally {
+        const KEPT: [C; 3] = [C::Busy, C::Open, C::Waiting];
+        let (tot, was) = (&self.totals, &self.before);
+        let dt = t - tot.wip_last;
+        Tally {
+            wip: was.wip + tot.wip_area + dt * f64::from(self.wip()),
+            waiting: was.waiting + tot.waiting_area + dt * f64::from(self.waiting_total),
+            completed: was.completed + tot.completed,
+            wait_sum: was.wait_sum + tot.wait_sum,
+            nodes: self.acc.iter().zip(&was.nodes).map(|(a, w)| std::array::from_fn(|k| w[k] + a.area(KEPT[k]) + (t - a.last) * f64::from(a.get(KEPT[k])))).collect(),
         }
     }
 
@@ -640,12 +655,45 @@ impl Engine {
 
     /// Discards everything measured so far and starts collecting.
     fn reset_statistics(&mut self) {
+        self.before = self.tally(self.now);
         self.origin = self.now;
         self.warm = true;
         for a in &mut self.acc {
             a.reset(self.now);
         }
         self.totals = Totals { wip_last: self.now, ..Default::default() };
+        if let Some(w) = &mut self.wait_map {
+            **w = WaitMap::default();
+        }
+        if let Some(w) = &mut self.watch {
+            **w = Watch::new(std::mem::take(&mut w.nodes), w.limit);
+        }
+    }
+
+    /// Records the end of a wait at a node, which may be zero.
+    #[inline]
+    fn waited(&mut self, node: u32, waited: f64) {
+        let a = &mut self.acc[node as usize];
+        a.wait_sum += waited;
+        a.wait_count += 1;
+        if self.watch.is_some() {
+            self.observe(node, waited, true);
+        }
+    }
+
+    /// Counts a wait at a watched node. Whoever gave up within the limit says
+    /// nothing about it; who gave up later, or was rejected, was not served.
+    #[cold]
+    fn observe(&mut self, node: u32, waited: f64, served: bool) {
+        let known = waited.is_finite();
+        let slot = self.m.clock.slot(if known { (self.now - waited).max(0.0) } else { self.now });
+        let Some(w) = self.watch.as_mut().filter(|w| w.nodes.contains(&node)) else { return };
+        let within = waited <= w.limit + 1e-9;
+        if served || !within {
+            w.total[slot] += 1;
+            w.wait_sum[slot] += if known { waited } else { 0.0 };
+            w.within[slot] += u32::from(served && within);
+        }
     }
 
     fn drain(&mut self) {
@@ -817,7 +865,7 @@ impl Engine {
         } else if self.accepts(ent, node, t) {
             self.deliver(ent, t);
         } else if let Some(s) = self.turned_away(node, t) {
-            self.acc[s as usize].balked += 1;
+            self.turn_away(s);
             self.abandon(ent, s);
         } else {
             self.add(node, C::Waiting, 1);
@@ -839,6 +887,14 @@ impl Engine {
             next.first().copied().filter(|_| next.iter().all(|t| station(*t)))
         } else {
             None
+        }
+    }
+
+    /// Counts an entity that found no room.
+    fn turn_away(&mut self, t: u32) {
+        self.acc[t as usize].balked += 1;
+        if self.watch.is_some() {
+            self.observe(t, f64::INFINITY, false);
         }
     }
 
@@ -1116,7 +1172,7 @@ impl Engine {
                 if self.has_room(t) {
                     self.enqueue(ent, t, q);
                 } else {
-                    self.acc[t as usize].balked += 1;
+                    self.turn_away(t);
                     self.divert(ent, t, q.divert);
                 }
             }
@@ -1189,11 +1245,10 @@ impl Engine {
                     a.sla_late += 1;
                 }
             }
-            let now = self.now;
-            if let Some(s) = &mut self.series {
-                let b = s.bucket(now);
-                s.done[b] += 1;
-                s.wait_sum[b] += wait as f32;
+            if let Some(w) = &mut self.wait_map {
+                let slot = self.m.clock.slot(e.created_at);
+                w.sum[slot] += wait;
+                w.count[slot] += 1;
             }
         } else {
             self.totals.other_exits += 1;
@@ -1267,10 +1322,8 @@ impl Engine {
     /// Takes an entity out of its queue because it goes on.
     fn leave_queue(&mut self, ent: u32, q: u32) {
         let waited = self.now - self.ents[ent as usize].mark;
-        let a = &mut self.acc[q as usize];
-        a.wait_sum += waited;
-        a.wait_count += 1;
-        a.served += 1;
+        self.waited(q, waited);
+        self.acc[q as usize].served += 1;
         self.dequeue(ent, q);
     }
 
@@ -1307,6 +1360,9 @@ impl Engine {
         }
         let CKind::Queue(c) = &self.m.nodes[q as usize].kind else { return };
         let to = c.renege_to;
+        if self.watch.is_some() {
+            self.observe(q, self.now - self.ents[ent as usize].mark, false);
+        }
         self.dequeue(ent, q);
         self.work.push_back(Work::ReleaseQueue(q));
         self.acc[q as usize].reneged += 1;
@@ -1523,10 +1579,8 @@ impl Engine {
             self.count_request(s, -1);
             for (p, n) in &units {
                 self.add(*p, C::Busy, *n as i32);
-                let a = &mut self.acc[*p as usize];
-                a.wait_sum += waited;
-                a.wait_count += 1;
-                a.served += 1;
+                self.waited(*p, waited);
+                self.acc[*p as usize].served += 1;
             }
             let c = &mut self.nodes[s as usize].channels[ch as usize];
             c.holds = units;

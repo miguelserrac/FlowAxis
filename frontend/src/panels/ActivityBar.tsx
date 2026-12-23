@@ -3,7 +3,7 @@ import { setView, useApp, type View } from "../lib/store";
 import { cx } from "../ui/controls";
 import { Icon } from "../ui/icons";
 
-const TOP: View[] = ["studio", "monte_carlo", "compare", "optimize", "resources"];
+const TOP: View[] = ["studio", "monte_carlo", "compare", "optimize", "analysis", "resources"];
 
 export function ActivityBar() {
   const t = useT();
@@ -20,7 +20,7 @@ export function ActivityBar() {
       onClick={() => setView(v)}
     >
       <Icon name={v} size={20} />
-      {job === v && <i className="busy" />}
+      {(job === v || (v === "analysis" && (job === "sensitivity" || job === "sizing"))) && <i className="busy" />}
     </button>
   );
   return (

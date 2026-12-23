@@ -164,20 +164,27 @@ fn apply(s: &mut Scenario, op: &EditOp, touched: &mut Touched) -> Result<(), Str
     Ok(())
 }
 
-/// Capacity of a station or pool: its peak when it follows a schedule.
+/// Capacity of a station or pool, which is its peak when it follows a
+/// schedule, or places of a limited queue.
 pub fn capacity_of(sc: &Scenario, node_id: &str) -> Option<u32> {
     let (cap, sched) = match &sc.node(node_id)?.kind {
         NodeKind::Server(c) => (c.capacity, &c.schedule_id),
         NodeKind::ResourcePool(c) => (c.capacity, &c.schedule_id),
+        NodeKind::Queue(c) => return c.capacity,
         _ => return None,
     };
     Some(sched.as_deref().and_then(|s| sc.schedule(s)).map_or(cap, |s| s.peak().round() as u32))
 }
 
-/// Changes the capacity of a station or pool. When it follows a schedule, a
+/// Changes the capacity of a station, pool or queue. When it follows a schedule, a
 /// private copy of the profile is scaled to the new peak; open hours always
 /// keep at least one unit.
 pub fn set_capacity(sc: &mut Scenario, node_id: &str, value: u32) -> Result<(), String> {
+    if let Some(NodeKind::Queue(c)) = sc.node_mut(node_id).map(|n| &mut n.kind) {
+        c.capacity = Some(value);
+        sc.result_stale = sc.last_result.is_some();
+        return Ok(());
+    }
     let old = capacity_of(sc, node_id).ok_or_else(|| format!("`{node_id}` has no capacity"))?;
     let sched = sc.node(node_id).and_then(|n| n.kind.schedule_id()).and_then(|s| sc.schedule(s)).cloned();
     let mut new_id = None;

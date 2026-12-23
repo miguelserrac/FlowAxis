@@ -143,11 +143,13 @@ fn thinning_reproduces_the_hourly_rate() {
     let m = std::sync::Arc::new(compile::CompiledModel::new(&s, &calendar()).unwrap());
     let mut counts = vec![0.0; SLOTS];
     for replica in 0..conf.replications {
-        let o = engine::EngineOptions { seed: 7, replica, warmup_sec: 0.0, series: Some((WEEK, SLOTS)), trace_moves: 0 };
+        let o = engine::EngineOptions { seed: 7, replica, ..Default::default() };
         let mut e = engine::Engine::new(m.clone(), &o);
-        e.run_until(WEEK);
-        for (c, d) in counts.iter_mut().zip(&e.series.as_ref().unwrap().done) {
-            *c += f64::from(*d);
+        let mut before = 0;
+        for (h, c) in counts.iter_mut().enumerate() {
+            e.run_until((h + 1) as f64 * HOUR);
+            *c += (e.totals.completed - before) as f64;
+            before = e.totals.completed;
         }
     }
     let n = f64::from(conf.replications);

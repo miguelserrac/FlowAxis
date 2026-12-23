@@ -1631,9 +1631,6 @@ progress::-webkit-progress-value {
   color: var(--text-3);
   font-size: 10.5px;
   font-variant-numeric: tabular-nums;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 .kpi.none {
   opacity: 0.6;
@@ -2908,4 +2905,197 @@ textarea:focus {
 }
 .shortcut-table:focus {
   outline: none;
+}
+
+/* ---------------------------------------------------------------- analysis */
+.view-tabs {
+  display: flex;
+  flex: none;
+  gap: 2px;
+  padding: 0 12px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+.view-tabs button {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 11px;
+  color: var(--text-2);
+  border-bottom: 2px solid transparent;
+  white-space: nowrap;
+}
+.view-tabs button:hover {
+  color: var(--text);
+}
+.view-tabs button.active {
+  color: var(--text);
+  border-color: var(--accent-hi);
+}
+.aside-top,
+.aside-form {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 0 14px 12px;
+}
+.aside-form > .btn {
+  align-self: flex-start;
+}
+.aside-form .limits {
+  padding: 0;
+  border: 0;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.aside-form textarea {
+  min-height: 90px;
+}
+.variable label span small {
+  display: block;
+  color: var(--text-3);
+  font-size: 10.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.constraints {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 7px;
+  padding: 12px 14px 0;
+}
+.constraints > .btn {
+  align-self: flex-start;
+}
+.constraints .row > :first-child {
+  flex: 1;
+  min-width: 0;
+}
+.apply-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 2px 14px 13px;
+}
+.apply-row .select {
+  width: 280px;
+}
+.with-auto {
+  display: flex;
+  gap: 3px;
+}
+.config-bar .field:has(.with-auto) {
+  width: 124px;
+}
+.with-auto button {
+  flex: none;
+  padding: 0 7px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  color: var(--text-3);
+  font-size: 11px;
+}
+.with-auto button:hover {
+  color: var(--text);
+}
+.with-auto button.active {
+  color: var(--on-accent);
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.summary ul {
+  margin: 0;
+  padding: 0 14px 12px;
+  list-style: none;
+  display: grid;
+  gap: 7px;
+}
+.summary li {
+  display: grid;
+  grid-template-columns: 14px minmax(0, max-content) auto;
+  justify-content: start;
+  gap: 9px;
+  line-height: 1.5;
+  user-select: text;
+}
+.summary li .icon {
+  margin-top: 2px;
+  color: var(--text-3);
+}
+.summary li.good .icon {
+  color: var(--ok);
+}
+.summary li.warn .icon {
+  color: var(--warn);
+}
+.summary li.bad .icon {
+  color: var(--bad);
+}
+button.link {
+  color: var(--accent-hi);
+  align-self: start;
+  white-space: nowrap;
+}
+button.link:hover {
+  text-decoration: underline;
+}
+.reasons {
+  margin: 0;
+  padding: 0 14px 13px 30px;
+  color: var(--text-2);
+  line-height: 1.6;
+}
+.data .left {
+  text-align: left;
+}
+.pickable tbody tr.selected {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.pick {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.pick input {
+  accent-color: var(--accent-hi);
+  margin: 0;
+}
+.level.healthy .icon {
+  color: var(--ok);
+}
+.chart .cell-value {
+  fill: var(--text);
+  font-size: 10px;
+  pointer-events: none;
+}
+.variable.roomy {
+  grid-template-columns: 1fr 62px 62px;
+}
+.with-auto .input {
+  flex: 1;
+}
+.pickable td:first-child {
+  white-space: normal;
+}
+.pick small {
+  display: block;
+  color: var(--text-3);
+  font-size: 11px;
+}
+@media (max-width: 1220px) {
+  .bottlenecks .btn span {
+    display: none;
+  }
+  .data th,
+  .data td {
+    padding-inline: 10px;
+  }
+  .data td:first-child {
+    white-space: normal;
+  }
+}
+.table-scroll:has(.pickable) {
+  max-height: none;
 }

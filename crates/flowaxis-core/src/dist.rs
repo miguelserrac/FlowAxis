@@ -205,6 +205,73 @@ impl Dist {
         }
     }
 
+    pub fn std_dev(&self) -> f64 {
+        let m = self.mean();
+        let var = match self {
+            Dist::Const(_) => 0.0,
+            Dist::Exp(m) => m * m,
+            Dist::TruncNormal(m, s, p0) => {
+                let a = -m / s;
+                let h = libm::exp(-0.5 * a * a) / (2.0 * std::f64::consts::PI).sqrt() / (1.0 - p0);
+                s * s * (1.0 + a * h - h * h)
+            }
+            Dist::LogNormal(_, s) => m * m * libm::expm1(s * s),
+            Dist::Weibull(k, l) => l * l * libm::exp(ln_gamma(1.0 + 2.0 / k)) - m * m,
+            Dist::Gamma(k, th) => k * th * th,
+            Dist::Triangular(a, c, b) => (a * a + b * b + c * c - a * b - a * c - b * c) / 18.0,
+            Dist::Uniform(a, b) => (b - a) * (b - a) / 12.0,
+            Dist::Empirical(v, cum, interp) => {
+                let mut prev = 0.0;
+                let mut second = 0.0;
+                for (i, c) in cum.iter().enumerate() {
+                    let square = if *interp { (v[i] * v[i] + v[i] * v[i + 1] + v[i + 1] * v[i + 1]) / 3.0 } else { v[i] * v[i] };
+                    second += (c - prev) * square;
+                    prev = *c;
+                }
+                second - m * m
+            }
+        };
+        var.max(0.0).sqrt()
+    }
+
+    /// Cumulative distribution function.
+    pub fn cdf(&self, x: f64) -> f64 {
+        if x < 0.0 {
+            return 0.0;
+        }
+        match self {
+            Dist::Const(v) => f64::from(u8::from(x >= *v)),
+            Dist::Exp(m) => -libm::expm1(-x / m),
+            Dist::TruncNormal(m, s, p0) => ((norm_cdf((x - m) / s) - p0) / (1.0 - p0)).max(0.0),
+            Dist::LogNormal(mu, s) => if x > 0.0 { norm_cdf((libm::log(x) - mu) / s) } else { 0.0 },
+            Dist::Weibull(k, l) => -libm::expm1(-libm::pow(x / l, *k)),
+            Dist::Gamma(k, th) => gamma_p(*k, x / th),
+            Dist::Triangular(a, c, b) => {
+                if x <= *a {
+                    0.0
+                } else if x < *c {
+                    (x - a) * (x - a) / ((b - a) * (c - a))
+                } else if x < *b {
+                    1.0 - (b - x) * (b - x) / ((b - a) * (b - c))
+                } else {
+                    1.0
+                }
+            }
+            Dist::Uniform(a, b) => ((x - a) / (b - a)).clamp(0.0, 1.0),
+            Dist::Empirical(v, cum, interp) => {
+                let i = v.partition_point(|a| *a <= x);
+                if i == 0 {
+                    return 0.0;
+                }
+                if !interp || i > cum.len() {
+                    return cum[(i - 1).min(cum.len() - 1)];
+                }
+                let prev = if i == 1 { 0.0 } else { cum[i - 2] };
+                prev + (cum[i - 1] - prev) * (x - v[i - 1]) / (v[i] - v[i - 1]).max(1e-12)
+            }
+        }
+    }
+
     /// Probability density at `x` (probability mass for discrete tables).
     pub fn pdf(&self, x: f64) -> f64 {
         if x < 0.0 {
@@ -316,4 +383,37 @@ pub fn density_preview(d: &Distribution, samples: usize) -> Result<DensityPrevie
         }
     };
     Ok(DensityPreview { mean: c.mean(), p50: c.quantile(0.5), p95: c.quantile(0.95), discrete, points })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::EmpiricalPoint;
+
+    #[test]
+    fn cumulative_quantile_and_moments_agree() {
+        let point = |value, weight| EmpiricalPoint { value, weight };
+        for d in [
+            Distribution::Exponential { mean: 40.0 },
+            Distribution::TruncatedNormal { mean: 20.0, std_dev: 15.0 },
+            Distribution::Lognormal { mean: 30.0, std_dev: 12.0 },
+            Distribution::Weibull { shape: 1.7, scale: 25.0 },
+            Distribution::Gamma { shape: 2.4, scale: 9.0 },
+            Distribution::Triangular { min: 5.0, mode: 9.0, max: 30.0 },
+            Distribution::Uniform { min: 3.0, max: 11.0 },
+            Distribution::Empirical { points: vec![point(1.0, 2.0), point(4.0, 1.0), point(9.0, 0.0)], interpolate: true },
+        ] {
+            let c = Dist::compile(&d);
+            for p in [0.01, 0.2, 0.5, 0.8, 0.99] {
+                assert!((c.cdf(c.quantile(p)) - p).abs() < 1e-6, "{d:?} at {p}");
+            }
+            // The mean of many quantiles is an integral over the distribution.
+            let n = 200_000;
+            let xs = (0..n).map(|i| c.quantile((f64::from(i) + 0.5) / f64::from(n)));
+            let (s, s2) = xs.fold((0.0, 0.0), |a, x| (a.0 + x, a.1 + x * x));
+            let (m, s2) = (s / f64::from(n), s2 / f64::from(n));
+            assert!((c.mean() - m).abs() < 1e-3 * m, "{d:?} mean");
+            assert!((c.std_dev() - (s2 - m * m).sqrt()).abs() < 3e-3 * m, "{d:?} deviation");
+        }
+    }
 }

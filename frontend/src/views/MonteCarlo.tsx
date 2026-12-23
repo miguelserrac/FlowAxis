@@ -8,6 +8,7 @@ import type { Band, Bottleneck, Estimate, KpiName, MonteCarloResult, RunWarning,
 import { clonePlusOne } from "../studio/actions";
 import { Button, cx, Empty, Field, Segmented, Select } from "../ui/controls";
 import { Icon } from "../ui/icons";
+import { BlocksOverTime, Periods, Summary, WeekWaits } from "./Evolution";
 import { RunConfigBar } from "./RunConfigBar";
 
 /** Formats an indicator with its natural unit. */
@@ -85,9 +86,11 @@ function Results({ result: r, scenario }: { result: MonteCarloResult; scenario: 
   const f = useFormat();
   const [metric, setMetric] = useState<"wip" | "waiting" | "throughput_per_hour" | "wait_sec">("wip");
   const [dist, setDist] = useState<"lead" | "wait">("lead");
-  const band: Band = r.series[metric];
   const duration = metric === "wait_sec";
-  const format = (v: number) => (duration ? f.dur(v) : metric === "throughput_per_hour" ? `${f.num(v)}/h` : f.num(v));
+  // In the unit that is shown, so that the ticks are round.
+  const shown = (list: number[]) => (duration ? list.map(f.durValue) : list);
+  const band: Band = { p10: shown(r.series[metric].p10), p50: shown(r.series[metric].p50), p90: shown(r.series[metric].p90) };
+  const format = (v: number) => (duration ? f.dur(v * f.unitSec) : metric === "throughput_per_hour" ? `${f.num(v)}/h` : f.num(v));
   const h = dist === "lead" ? r.lead_histogram : r.wait_histogram;
   const marks = useMemo(() => {
     const out = [];
@@ -108,9 +111,11 @@ function Results({ result: r, scenario }: { result: MonteCarloResult; scenario: 
           sec: f.num(r.elapsed_ms / 1000, 2),
           mem: f.bytes(r.engine_bytes),
         })}
+        {r.warmup && ` · ${t(r.warmup.settles ? "mc.auto_warmup" : "mc.no_warmup", { h: f.plain(r.config.warmup_sec / 3600, 1) })}`}
+        {r.precision?.met && ` · ${t("mc.precision_met", { v: f.pct(r.precision.reached_pct) })}`}
         {scenario.result_stale && <em className="note warn">{t("mc.stale")}</em>}
       </p>
-      <RunNotices result={r} />
+      <Summary result={r} scenario={scenario} />
       <div className="kpis">
         {CARDS.map((k) => (
           <KpiCard key={k} name={k} value={r.kpis[k]} />
@@ -162,10 +167,15 @@ function Results({ result: r, scenario }: { result: MonteCarloResult; scenario: 
             rows: band.p50.map((v, i) => [f.plain(((i + 1) * r.series.bucket_sec) / 3600, 1), format(band.p10[i]), format(v), format(band.p90[i])]),
           })}
         >
-          <BandChart band={band} bucketSec={r.series.bucket_sec} warmupSec={r.config.warmup_sec} format={format} axis={(v) => f.axis(duration ? f.durValue(v) : v)} label={t("mc.series_title")} />
+          <BandChart band={band} bucketSec={r.series.bucket_sec} warmupSec={r.config.warmup_sec} format={format} axis={f.axis} label={t("mc.series_title")} />
         </ChartCard>
       </div>
       <Bottlenecks result={r} scenario={scenario} />
+      <div className="cards">
+        {r.week && <WeekWaits week={r.week} />}
+        {!!r.series.nodes?.length && <BlocksOverTime result={r} scenario={scenario} />}
+        {(r.periods?.length ?? 0) > 1 && <Periods periods={r.periods!} />}
+      </div>
       <section className="card">
         <header>
           <h3>{t("mc.all_kpis")}</h3>
@@ -228,13 +238,17 @@ export function RunNotices({ result: r, title }: { result: MonteCarloResult; tit
           max: f.dur(r.kpis.unfinished_age_max?.max),
           lead: f.dur(r.kpis.lead_mean?.mean),
         });
+      case "not_settled":
+        return t("warning.not_settled");
+      case "imprecise":
+        return t("warning.imprecise", { v: f.pct(r.precision?.reached_pct), n: r.config.replications });
     }
   };
   return (
     <div className="notices" role="status">
       {title && <strong>{title}</strong>}
       {r.warnings.map((w, i) => (
-        <p key={i} className={cx("note", w.code === "unfinished" ? "warn" : "bad")}>
+        <p key={i} className={cx("note", ["unfinished", "not_settled", "imprecise"].includes(w.code) ? "warn" : "bad")}>
           {text(w)}
         </p>
       ))}
@@ -321,6 +335,7 @@ function Bottlenecks({ result, scenario }: { result: MonteCarloResult; scenario:
                   <Button
                     icon="clone"
                     small
+                    title={t("action.clone_plus_one")}
                     kind={b.level === "healthy" ? "plain" : "primary"}
                     onClick={async () => {
                       const id = await clonePlusOne(scenario, b.node_id, t("bottleneck.variant", { name: name(b.node_id) }));

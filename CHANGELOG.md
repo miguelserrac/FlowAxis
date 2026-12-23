@@ -18,6 +18,14 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - **Arrivals by appointment** (agenda, lateness and no-shows) and **from a record** of instants.
 - Stations can **interrupt a service for a more urgent entity** and resume it later. Shared resources accept **alternatives** in order of preference. Every block accepts a **cost per use**.
 - **Real calendar**: start date, monthly seasonality, holidays and special days, to simulate months or years.
+- **Analysis** view, everything computed on this computer:
+  - *Sensitivity*: tornado, curve and two-variable map over arrivals, times, capacities, patience, failures and routing, with common random numbers and a confidence interval for every difference.
+  - *Shifts*: the units needed in each slot of the week to reach a service level, checked by simulating and applied as a new scenario.
+  - *Data fitting*: parameters by maximum likelihood, Kolmogorov-Smirnov and Anderson-Darling tests, histogram and Q-Q plot. A distribution that a test rejects is never presented as a good fit.
+  - *Queue calculator*: M/M/c, M/M/c/K, Erlang B, C and A, and M/G/1, checked against the simulation when the model meets their assumptions, and with the reasons when it does not.
+- **Automatic warm-up** (MSER-5) and **replications until a requested precision**, with a maximum.
+- Results in plain language, wait by hour of arrival, utilisation and queue of each block along the time, and evolution by month.
+- The optimiser can also vary the places of a queue and meet several limits at once.
 - Four more templates: call centre, restaurant, appointments and assembly line.
 - Project properties, *Save a copy*, and a `.flowaxis` file dropped on the window opens it.
 - The left panel shows the blocks by category with a search box and an outline of the model.

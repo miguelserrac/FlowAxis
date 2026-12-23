@@ -8,10 +8,15 @@ use crate::live::{LiveCommand, LiveModel, LivePlayer, LiveStatus};
 use flowaxis_core::edit::{apply_edits, fresh_id, set_capacity, EditOp, Touched};
 use flowaxis_core::layout::{auto_layout, needs_layout};
 use flowaxis_core::live::{LiveIndex, StateFrame};
-use flowaxis_core::templates::{build, Lang, Template};
+use flowaxis_core::queueing::{self, Contrast, Obstacle, Recognized};
+use flowaxis_core::sensitivity::{self, SensitivityRequest, SensitivityResult};
+use flowaxis_core::sizing::{self, SizingRequest, SizingResult};
 use flowaxis_core::study::{refresh_stale, slim_comparison, slim_optimization, Study};
+use flowaxis_core::summary::{summarize, Finding};
+use flowaxis_core::templates::{build, Lang, Template};
 use flowaxis_core::validate::validate_structure;
 use flowaxis_core::*;
+use schemars::JsonSchema;
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -31,6 +36,8 @@ pub enum JobKind {
     MonteCarlo,
     Compare,
     Optimize,
+    Sensitivity,
+    Sizing,
 }
 
 /// Notifications for the interface.
@@ -43,6 +50,8 @@ pub enum HubEvent {
     MonteCarlo { origin: Origin, scenario_id: String },
     Comparison { origin: Origin, result: Box<Study<Comparison>> },
     Optimization { origin: Origin, result: Box<Study<OptimizeResult>> },
+    /// The document has a new sensitivity analysis or a new shift proposal.
+    Analysis { origin: Origin, kind: JobKind },
     LiveIndex(LiveIndex),
     LiveFrame(Box<StateFrame>),
     LiveUnavailable { reason: String },
@@ -613,10 +622,7 @@ impl Hub {
 
     /// Runs a Monte Carlo experiment and stores its summary in the scenario.
     pub fn run_monte_carlo(&self, id: &str, cfg: &RunConfig, origin: Origin) -> Res<MonteCarloResult> {
-        let (sc, cal) = {
-            let s = self.read()?;
-            (find(&s.project, id)?.clone(), s.project.settings.calendar.clone())
-        };
+        let (sc, cal) = self.model(id)?;
         let cfg = self.bounded(cfg);
         let r = self.job(JobKind::MonteCarlo, origin, |c| run_monte_carlo(&sc, &cal, &cfg, c))?;
         self.store_result(&sc, &r)?;
@@ -653,16 +659,79 @@ impl Hub {
     }
 
     pub fn optimize(&self, id: &str, req: &OptimizeRequest, origin: Origin) -> Res<OptimizeResult> {
-        let (sc, cal) = {
-            let s = self.read()?;
-            (find(&s.project, id)?.clone(), s.project.settings.calendar.clone())
-        };
+        let (sc, cal) = self.model(id)?;
         let req = OptimizeRequest { run: self.bounded(&req.run), ..req.clone() };
         let r = self.job(JobKind::Optimize, origin, |c| optimize(&sc, &cal, &req, c))?;
         let study = Study::new(now(), [&sc], &cal, slim_optimization(r.clone()));
         let study = self.store_study(study, |p| &mut p.studies.optimization)?;
         self.emit(HubEvent::Optimization { origin, result: Box::new(study) });
         Ok(r)
+    }
+
+    pub fn sensitivity(&self, id: &str, req: &SensitivityRequest, origin: Origin) -> Res<SensitivityResult> {
+        let (sc, cal) = self.model(id)?;
+        let req = SensitivityRequest { run: self.bounded(&req.run), ..req.clone() };
+        let r = self.job(JobKind::Sensitivity, origin, |c| sensitivity::analyze(&sc, &cal, &req, c))?;
+        self.store_study(Study::new(now(), [&sc], &cal, r.clone()), |p| &mut p.studies.sensitivity)?;
+        self.emit(HubEvent::Analysis { origin, kind: JobKind::Sensitivity });
+        Ok(r)
+    }
+
+    /// Proposes a weekly shift for a station or a pool of resources.
+    pub fn size_shifts(&self, id: &str, req: &SizingRequest, origin: Origin) -> Res<SizingResult> {
+        let (sc, cal) = self.model(id)?;
+        let req = SizingRequest { run: self.bounded(&req.run), ..req.clone() };
+        let r = self.job(JobKind::Sizing, origin, |c| sizing::size(&sc, &cal, &req, c))?;
+        self.store_study(Study::new(now(), [&sc], &cal, r.clone()), |p| &mut p.studies.sizing)?;
+        self.emit(HubEvent::Analysis { origin, kind: JobKind::Sizing });
+        Ok(r)
+    }
+
+    /// Creates a scenario with the last proposed shift.
+    pub fn apply_sizing(&self, name: &str, origin: Origin) -> Res<String> {
+        let sc = {
+            let s = self.read()?;
+            let r = &s.project.studies.sizing.as_ref().ok_or("there is no shift proposal to apply")?.result;
+            let mut sc = sizing::with_profile(find(&s.project, &r.scenario_id)?, &r.request.node_id, &r.units, name)?;
+            sc.name = name.into();
+            sc.locked = false;
+            sc.origin = if origin == Origin::Mcp { ScenarioOrigin::Mcp } else { ScenarioOrigin::Optimizer };
+            sc
+        };
+        self.create_scenario(sc, origin)
+    }
+
+    fn model(&self, id: &str) -> Res<(Scenario, Calendar)> {
+        let s = self.read()?;
+        Ok((find(&s.project, id)?.clone(), s.project.settings.calendar.clone()))
+    }
+
+    /// Whether queueing theory describes a scenario and, if its results are
+    /// up to date, how close both answers are.
+    pub fn check_theory(&self, id: &str) -> Res<TheoryCheck> {
+        let s = self.read()?;
+        let sc = find(&s.project, id)?;
+        let mut check = TheoryCheck::default();
+        match queueing::recognize(sc, &s.project.settings.calendar) {
+            Err(obstacles) => check.obstacles = obstacles,
+            Ok(found) => {
+                if let Some(r) = sc.last_result.as_ref().filter(|_| !sc.result_stale) {
+                    match queueing::contrast(&found, r) {
+                        Ok(c) => check.contrast = c,
+                        Err(e) => check.error = Some(e),
+                    }
+                }
+                check.found = Some(found);
+            }
+        }
+        Ok(check)
+    }
+
+    /// Main conclusions of the last results of a scenario, in plain words.
+    pub fn summary(&self, id: &str, lang: Lang) -> Res<Vec<Finding>> {
+        let s = self.read()?;
+        let sc = find(&s.project, id)?;
+        Ok(sc.last_result.as_ref().map(|r| summarize(sc, &s.project.settings, r, lang)).unwrap_or_default())
     }
 
     /// Keeps an outcome in the document; it may already be out of date if the
@@ -698,6 +767,19 @@ impl Hub {
         };
         self.live(LiveCommand::Load { model: Box::new(model), restart });
     }
+}
+
+/// Comparison of a scenario with queueing theory.
+#[derive(Debug, Clone, Default, Serialize, JsonSchema)]
+pub struct TheoryCheck {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub found: Option<Recognized>,
+    /// Why no formula describes the model.
+    pub obstacles: Vec<Obstacle>,
+    /// Empty without up-to-date results.
+    pub contrast: Vec<Contrast>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Description of a change for the history and the interface.

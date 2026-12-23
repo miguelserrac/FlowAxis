@@ -168,6 +168,24 @@ impl Calendar {
     }
 }
 
+/// Replications added until an indicator is known well enough.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Precision {
+    /// Name of the system indicator.
+    pub kpi: String,
+    /// Half-width of its 95% confidence interval, as a percentage of its mean.
+    pub relative_pct: f64,
+    /// Replications after which the run ends anyway.
+    pub max_replications: u32,
+}
+
+impl Default for Precision {
+    fn default() -> Self {
+        Self { kpi: "wait_mean".into(), relative_pct: 5.0, max_replications: 300 }
+    }
+}
+
 /// Monte Carlo run configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -176,7 +194,14 @@ pub struct RunConfig {
     pub horizon_sec: f64,
     /// Transient period simulated before statistics are collected, in seconds.
     pub warmup_sec: f64,
+    /// Chooses the warm-up from pilot runs instead (MSER-5 rule).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_warmup: bool,
+    /// Replications to run, or to start with when there is a target precision.
     pub replications: u32,
+    /// Only for the runs and comparisons of scenarios.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub precision: Option<Precision>,
     /// Master seed. The same seed always reproduces the same result.
     pub seed: u64,
     /// Upper bound of worker threads; 0 uses every logical core.
@@ -185,7 +210,15 @@ pub struct RunConfig {
 
 impl Default for RunConfig {
     fn default() -> Self {
-        Self { horizon_sec: 7.0 * 24.0 * HOUR, warmup_sec: 24.0 * HOUR, replications: 30, seed: 20_260, max_threads: 0 }
+        Self {
+            horizon_sec: 7.0 * 24.0 * HOUR,
+            warmup_sec: 24.0 * HOUR,
+            auto_warmup: false,
+            replications: 30,
+            precision: None,
+            seed: 20_260,
+            max_threads: 0,
+        }
     }
 }
 

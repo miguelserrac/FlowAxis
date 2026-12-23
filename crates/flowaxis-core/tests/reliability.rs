@@ -54,7 +54,7 @@ fn every_circular_wait_is_found_soon() {
     let s = rework(blocking(2), 2);
     let m = std::sync::Arc::new(compile::CompiledModel::new(&s, &calendar()).unwrap());
     for replica in 0..40 {
-        let o = EngineOptions { seed: 5, replica, warmup_sec: 0.0, series: None, trace_moves: 0 };
+        let o = EngineOptions { seed: 5, replica, warmup_sec: 0.0, ..Default::default() };
         let mut e = Engine::new(m.clone(), &o);
         e.run_until(3_000.0 * HOUR);
         let d = e.deadlock.clone().unwrap();
@@ -117,6 +117,7 @@ fn the_optimizer_discards_configurations_that_lock() {
         max_budget: None,
         target_sla_sec: None,
         min_sla_pct: None,
+        constraints: vec![],
         run: cfg(200.0, 0.0, 4),
         max_evaluations: None,
     };
@@ -195,7 +196,7 @@ fn traffic_equations_follow_rework_routes_pools_and_schedules() {
 /// Service time that each entity received, by its order of arrival.
 fn services(s: &Scenario) -> BTreeMap<u32, f64> {
     let m = std::sync::Arc::new(compile::CompiledModel::new(s, &calendar()).unwrap());
-    let o = EngineOptions { seed: 9, replica: 3, warmup_sec: 0.0, series: None, trace_moves: 8 };
+    let o = EngineOptions { seed: 9, replica: 3, warmup_sec: 0.0, trace_moves: 8, ..Default::default() };
     let mut e = Engine::new(m.clone(), &o);
     let at = |id: &str| s.nodes.iter().position(|n| n.id == id).unwrap() as u32;
     let (srv, out) = (at("srv"), at("out"));

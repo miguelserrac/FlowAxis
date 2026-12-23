@@ -377,6 +377,7 @@ fn optimizer_returns_a_non_dominated_frontier() {
         max_budget: None,
         target_sla_sec: None,
         min_sla_pct: None,
+        constraints: vec![],
         run: cfg(60.0, 5.0, 8),
         max_evaluations: None,
     };

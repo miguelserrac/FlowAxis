@@ -8,10 +8,15 @@ use crate::App;
 use flowaxis_core::compare::{diff_scenarios, DiffEntry};
 use flowaxis_core::dist::{density_preview, DensityPreview};
 use flowaxis_core::diagram::{thumbnail, Thumbnail};
-use flowaxis_core::templates::{build, Sector, Template};
+use flowaxis_core::fit::{fit, FitReport};
+use flowaxis_core::queueing::{self, QueueReport, QueueRequest};
+use flowaxis_core::sensitivity::SensitivityRequest;
+use flowaxis_core::sizing::SizingRequest;
+use flowaxis_core::summary::Finding;
+use flowaxis_core::templates::{build, Lang, Sector, Template};
 use flowaxis_core::*;
 use flowaxis_mcp::history::ChangeKind;
-use flowaxis_mcp::hub::{DocumentStatus, ProjectView};
+use flowaxis_mcp::hub::{DocumentStatus, ProjectView, TheoryCheck};
 use flowaxis_mcp::live::{LiveCommand, LiveStatus};
 use flowaxis_mcp::{Hub, Origin};
 use serde::{Deserialize, Serialize};
@@ -174,6 +179,42 @@ pub async fn compare(app: AppHandle, ids: Vec<String>, config: RunConfig) -> Res
 #[tauri::command]
 pub async fn optimize(app: AppHandle, id: String, request: OptimizeRequest) -> Res<()> {
     heavy(&app, move |h| h.optimize(&id, &request, Origin::Ui).map(|_| ())).await
+}
+
+#[tauri::command]
+pub async fn sensitivity(app: AppHandle, id: String, request: SensitivityRequest) -> Res<()> {
+    heavy(&app, move |h| h.sensitivity(&id, &request, Origin::Ui).map(|_| ())).await
+}
+
+#[tauri::command]
+pub async fn size_shifts(app: AppHandle, id: String, request: SizingRequest) -> Res<()> {
+    heavy(&app, move |h| h.size_shifts(&id, &request, Origin::Ui).map(|_| ())).await
+}
+
+#[tauri::command]
+pub fn apply_sizing(app: State<'_, App>, name: String) -> Res<String> {
+    app.hub.apply_sizing(&name, Origin::Ui)
+}
+
+/// Fits every family to a list of durations in seconds.
+#[tauri::command]
+pub async fn fit_samples(app: AppHandle, samples: Vec<f64>) -> Res<FitReport> {
+    heavy(&app, move |_| fit(&samples)).await
+}
+
+#[tauri::command]
+pub fn queue_calculator(request: QueueRequest) -> Res<QueueReport> {
+    queueing::analyze(&request)
+}
+
+#[tauri::command]
+pub fn check_theory(app: State<'_, App>, id: String) -> Res<TheoryCheck> {
+    app.hub.check_theory(&id)
+}
+
+#[tauri::command]
+pub fn summary(app: State<'_, App>, id: String, lang: Lang) -> Res<Vec<Finding>> {
+    app.hub.summary(&id, lang)
 }
 
 #[tauri::command]

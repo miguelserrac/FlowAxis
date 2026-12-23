@@ -16,6 +16,7 @@ import { Icon, Logo } from "./ui/icons";
 import { Compare } from "./views/Compare";
 import { Home } from "./views/Home";
 import { MonteCarlo } from "./views/MonteCarlo";
+import { Analysis } from "./views/Analysis";
 import { Optimize } from "./views/Optimize";
 import { Resources } from "./views/Resources";
 import { SettingsView } from "./views/Settings";
@@ -72,6 +73,7 @@ function Workbench() {
               {view === "monte_carlo" && <MonteCarlo />}
               {view === "compare" && <Compare />}
               {view === "optimize" && <Optimize />}
+              {view === "analysis" && <Analysis />}
               {view === "resources" && <Resources />}
               {view === "settings" && <SettingsView />}
             </main>

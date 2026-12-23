@@ -200,6 +200,13 @@ pub fn run() {
             commands::run_monte_carlo,
             commands::compare,
             commands::optimize,
+            commands::sensitivity,
+            commands::size_shifts,
+            commands::apply_sizing,
+            commands::fit_samples,
+            commands::queue_calculator,
+            commands::check_theory,
+            commands::summary,
             commands::cancel_job,
             commands::live_control,
             commands::library,
@@ -265,7 +272,7 @@ struct HeadlessSink {
 
 impl EventSink for HeadlessSink {
     fn emit(&self, event: HubEvent) {
-        if matches!(event, HubEvent::ProjectChanged { .. } | HubEvent::MonteCarlo { .. } | HubEvent::Comparison { .. } | HubEvent::Optimization { .. }) {
+        if matches!(event, HubEvent::ProjectChanged { .. } | HubEvent::MonteCarlo { .. } | HubEvent::Comparison { .. } | HubEvent::Optimization { .. } | HubEvent::Analysis { .. }) {
             if let Some(h) = self.hub.get().and_then(Weak::upgrade) {
                 let _ = self.session.keep(&h);
             }

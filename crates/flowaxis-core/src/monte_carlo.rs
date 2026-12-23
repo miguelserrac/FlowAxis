@@ -2,22 +2,28 @@
 
 use crate::bottleneck::{diagnose, Bottleneck};
 use crate::compile::{CKind, CompiledModel};
-use crate::engine::{Deadlock, Engine, EngineOptions, NodeAcc, C};
+use crate::engine::{Deadlock, Engine, EngineOptions, NodeAcc, WaitMap, C};
 use crate::model::*;
 use crate::stats::{percentile, Estimate, Histogram, Sketch, Welford};
+use crate::warmup::{self, Warmup};
 use rayon::prelude::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// Buckets of the evolution charts.
 pub const SERIES_BUCKETS: usize = 96;
 /// Bins of the distribution charts.
 pub const HISTOGRAM_BINS: usize = 60;
 /// Slices per replica: granularity of progress reports and cancellation.
-const SLICES: u64 = 50;
+const SLICES: u64 = SERIES_BUCKETS as u64;
+/// Replicas whose details are kept at once before adding them to the total.
+const CHUNK: u32 = 64;
+/// Replications needed before trusting an interval to decide when to stop.
+const MIN_FOR_PRECISION: u32 = 10;
 
 /// Names of the system indicators, in presentation order.
 pub const KPIS: [&str; 27] = [
@@ -86,6 +92,10 @@ impl Control {
     pub(crate) fn expect(&self, replicas: u64) {
         self.total.fetch_add(replicas * SLICES, Ordering::Relaxed);
     }
+    /// A whole replica ended.
+    pub(crate) fn advance_replica(&self) {
+        self.done.fetch_add(SLICES, Ordering::Relaxed);
+    }
 }
 
 /// Statistics of one node averaged across replications.
@@ -133,6 +143,57 @@ pub struct Series {
     pub waiting: Band,
     pub throughput_per_hour: Band,
     pub wait_sec: Band,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<NodeSeries>,
+}
+
+/// Evolution of one block, as the mean of the replications.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct NodeSeries {
+    pub node_id: String,
+    /// Share of the open capacity in use, 0 to 1; empty without capacity.
+    pub utilization: Vec<f64>,
+    pub waiting: Vec<f64>,
+}
+
+/// Mean wait of the completed entities by the hour of the week in which they
+/// arrived, slot 0 being Monday 00:00.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WeekMap {
+    /// Seconds; absent in the hours without arrivals.
+    pub wait_sec: Vec<Option<f64>>,
+    /// Completed entities per week that arrived in that hour.
+    pub entities: Vec<f64>,
+}
+
+/// Averages of one month, or of four weeks when the calendar has no dates.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Period {
+    /// `YYYY-MM`, or empty without dates.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub month: String,
+    /// Seconds since the beginning of the simulation.
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub arrivals: Estimate,
+    pub completed: Estimate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_mean: Option<Estimate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_mean: Option<Estimate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sla_pct: Option<Estimate>,
+    pub abandoned: Estimate,
+    pub total_cost: Estimate,
+}
+
+/// How well the chosen indicator is known.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PrecisionReport {
+    /// Half-width of the interval as a percentage of the mean.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reached_pct: Option<f64>,
+    pub met: bool,
 }
 
 /// Something that limits what can be concluded from a run.
@@ -149,6 +210,11 @@ pub enum WarningCode {
     /// Many entities had not finished, so times of completed ones look better
     /// than what everybody suffered. `value` is the mean number still inside.
     Unfinished,
+    /// The model never settles, so no warm-up could be chosen.
+    NotSettled,
+    /// The replications ended before reaching the target precision. `value` is
+    /// the one reached, in percent.
+    Imprecise,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -186,6 +252,14 @@ pub struct MonteCarloResult {
     pub lead_histogram: Histogram,
     pub wait_histogram: Histogram,
     pub series: Series,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub week: Option<WeekMap>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub periods: Vec<Period>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup: Option<Warmup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precision: Option<PrecisionReport>,
     /// Tightest lead-time target among the sinks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sla_target_sec: Option<f64>,
@@ -225,10 +299,56 @@ pub(crate) struct Replica {
     pub kpis: [f64; KPIS.len()],
     nodes: Vec<NodeReplica>,
     series: [Vec<f32>; 4],
+    periods: Vec<[f64; PERIOD_FIELDS]>,
+    detail: Option<Box<Detail>>,
     events: u64,
     pub unstable: bool,
     pub deadlock: Option<Deadlock>,
     bytes: u64,
+}
+
+impl Replica {
+    /// One of `optimize::NODE_METRICS`.
+    pub fn node_metric(&self, node: usize, which: usize) -> f64 {
+        let n = &self.nodes[node];
+        [n.utilization, n.waiting, n.wait_sec][which]
+    }
+}
+
+/// Arrivals, completed, wait, lead, inside the target, measured, abandoned and
+/// cost.
+const PERIOD_FIELDS: usize = 8;
+
+/// Parts of a replica that are added to the total and forgotten.
+struct Detail {
+    lead: Sketch,
+    wait: Sketch,
+    week: WaitMap,
+    /// Busy, open and waiting areas by node and bucket.
+    nodes: Vec<[f32; 3]>,
+}
+
+#[derive(Default)]
+struct Merged {
+    lead: Sketch,
+    wait: Sketch,
+    week: WaitMap,
+    nodes: Vec<[f64; 3]>,
+}
+
+impl Merged {
+    fn add(&mut self, d: &Detail) {
+        self.lead.merge(&d.lead);
+        self.wait.merge(&d.wait);
+        for i in 0..SLOTS {
+            self.week.sum[i] += d.week.sum[i];
+            self.week.count[i] = self.week.count[i].saturating_add(d.week.count[i]);
+        }
+        self.nodes.resize(d.nodes.len(), [0.0; 3]);
+        for (a, b) in self.nodes.iter_mut().zip(&d.nodes) {
+            (0..3).for_each(|k| a[k] += f64::from(b[k]));
+        }
+    }
 }
 
 pub fn check_config(c: &RunConfig) -> Result<(), String> {
@@ -243,6 +363,17 @@ pub fn check_config(c: &RunConfig) -> Result<(), String> {
     }
     if c.seed > MAX_SEED {
         return Err("`seed` must be below 2^53".into());
+    }
+    if let Some(p) = &c.precision {
+        if !KPIS.contains(&p.kpi.as_str()) {
+            return Err(format!("`{}` is not an indicator", p.kpi));
+        }
+        if !(p.relative_pct.is_finite() && (0.1..=100.0).contains(&p.relative_pct)) {
+            return Err("`relative_pct` must be between 0.1 and 100".into());
+        }
+        if p.max_replications < c.replications || p.max_replications > 10_000 {
+            return Err("`max_replications` must be between the initial replications and 10000".into());
+        }
     }
     Ok(())
 }
@@ -356,69 +487,121 @@ fn node_replica(m: &CompiledModel, e: &Engine, i: usize) -> NodeReplica {
     }
 }
 
-/// Runs every replica on a bounded pool. Replica order is preserved, so the
-/// aggregation below never depends on thread scheduling.
-pub(crate) fn run_replicas(
-    m: &CompiledModel,
-    cfg: &RunConfig,
-    buckets: usize,
-    sketches: Option<&Mutex<(Sketch, Sketch)>>,
-    ctl: &Control,
-) -> Result<Vec<Replica>, String> {
-    let total = cfg.warmup_sec + cfg.horizon_sec;
-    let run = |replica: u32| -> Option<Replica> {
-        // A private copy keeps reference counting local to each thread.
-        let model = Arc::new(m.clone());
-        let mut e = Engine::new(
-            model,
-            &EngineOptions {
-                seed: cfg.seed,
-                replica,
-                warmup_sec: cfg.warmup_sec,
-                series: (buckets > 0).then_some((total, buckets)),
-                trace_moves: 0,
-            },
-        );
-        for k in 1..=SLICES {
-            if ctl.is_cancelled() {
-                return None;
-            }
-            if !e.stopped() {
-                e.run_until(if k == SLICES { total } else { total * k as f64 / SLICES as f64 });
-            }
-            ctl.done.fetch_add(1, Ordering::Relaxed);
-        }
-        e.sync();
-        if e.deadlock.is_some() {
-            e.freeze_series(total);
-        }
-        if let Some(s) = sketches {
-            if let Ok(mut g) = s.lock() {
-                g.0.merge(&e.totals.lead);
-                g.1.merge(&e.totals.wait);
-            }
-        }
-        let series = e.series.take().map_or_else(Default::default, |s| {
-            let per_hour = (HOUR / (total / buckets as f64)) as f32;
-            let wait = s.wait_sum.iter().zip(&s.done).map(|(w, n)| if *n > 0 { w / *n as f32 } else { f32::NAN }).collect();
-            [s.wip, s.waiting, s.done.iter().map(|d| *d as f32 * per_hour).collect(), wait]
-        });
-        Some(Replica {
-            kpis: system_kpis(m, &e),
-            nodes: (0..m.nodes.len()).map(|i| node_replica(m, &e, i)).collect(),
-            series,
-            events: e.events,
-            unstable: e.unstable,
-            deadlock: e.deadlock.clone(),
-            bytes: e.memory_bytes() as u64,
-        })
-    };
+/// Calculates something for each index on a bounded pool. The order of the
+/// outcome never depends on the scheduling of the threads.
+pub(crate) fn parallel<T: Send>(threads: u32, range: Range<u32>, f: impl Fn(u32) -> Option<T> + Sync) -> Result<Vec<T>, String> {
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(cfg.max_threads as usize)
+        .num_threads(threads as usize)
         .build()
         .map_err(|e| format!("cannot start worker threads: {e}"))?;
-    let out: Vec<Option<Replica>> = pool.install(|| (0..cfg.replications).into_par_iter().map(run).collect());
+    let out: Vec<Option<T>> = pool.install(|| range.into_par_iter().map(&f).collect());
     out.into_iter().collect::<Option<Vec<_>>>().ok_or_else(|| "cancelled".to_string())
+}
+
+/// Runs one replica. With `periods`, the limits of the months, it also keeps
+/// its evolution.
+fn run_replica(m: &CompiledModel, cfg: &RunConfig, replica: u32, periods: Option<&[f64]>, ctl: &Control) -> Option<Replica> {
+    let total = cfg.warmup_sec + cfg.horizon_sec;
+    let options = EngineOptions { seed: cfg.seed, replica, warmup_sec: cfg.warmup_sec, wait_map: periods.is_some(), ..Default::default() };
+    // A private copy keeps reference counting local to each thread.
+    let mut e = Engine::new(Arc::new(m.clone()), &options);
+    let mut limits = periods.unwrap_or_default().iter().copied().peekable();
+    let mut months: Vec<[f64; PERIOD_FIELDS]> = Vec::new();
+    let mut series: [Vec<f32>; 4] = Default::default();
+    let mut nodes: Vec<[f32; 3]> = Vec::new();
+    let mut last = e.tally(0.0);
+    let width = total / SLICES as f64;
+    for k in 1..=SLICES {
+        if ctl.is_cancelled() {
+            return None;
+        }
+        let t = if k == SLICES { total } else { width * k as f64 };
+        while let Some(limit) = limits.next_if(|l| *l <= t) {
+            if !e.stopped() {
+                e.run_until(limit);
+            }
+            months.push(period_totals(m, &mut e));
+        }
+        if !e.stopped() {
+            e.run_until(t);
+        }
+        if periods.is_some() {
+            let now = e.tally(t);
+            let done = (now.completed - last.completed) as f64;
+            let wait = if done > 0.0 { (now.wait_sum - last.wait_sum) / done } else { f64::NAN };
+            let row = [(now.wip - last.wip) / width, (now.waiting - last.waiting) / width, done * HOUR / width, wait];
+            series.iter_mut().zip(row).for_each(|(s, v)| s.push(v as f32));
+            nodes.extend(now.nodes.iter().zip(&last.nodes).map(|(a, b)| -> [f32; 3] { std::array::from_fn(|k| (a[k] - b[k]) as f32) }));
+            last = now;
+        }
+        ctl.done.fetch_add(1, Ordering::Relaxed);
+    }
+    e.sync();
+    let kpis = system_kpis(m, &e);
+    let detail = e.wait_map.take().map(|week| {
+        Box::new(Detail { lead: std::mem::take(&mut e.totals.lead), wait: std::mem::take(&mut e.totals.wait), week: *week, nodes })
+    });
+    Some(Replica {
+        kpis,
+        nodes: (0..m.nodes.len()).map(|i| node_replica(m, &e, i)).collect(),
+        series,
+        // What happened in each period is the change between its limits.
+        periods: months.windows(2).map(|w| std::array::from_fn(|k| w[1][k] - w[0][k])).collect(),
+        detail,
+        events: e.events,
+        unstable: e.unstable,
+        deadlock: e.deadlock.clone(),
+        bytes: e.memory_bytes() as u64,
+    })
+}
+
+/// Totals since the end of the warm-up.
+fn period_totals(m: &CompiledModel, e: &mut Engine) -> [f64; PERIOD_FIELDS] {
+    e.sync();
+    let hours = e.measured() / HOUR;
+    let cost: f64 = m.nodes.iter().zip(&e.acc).map(|(n, a)| node_cost(&n.kind, &n.cost, a, hours)).map(|c| c[0] + c[1] + c[2]).sum();
+    let t = &e.totals;
+    let sla = if m.has_sla { (t.sla_ok as f64, (t.sla_measured + t.abandoned) as f64) } else { (0.0, 0.0) };
+    [t.arrivals as f64, t.completed as f64, t.wait_sum, t.lead_sum, sla.0, sla.1, t.abandoned as f64, cost]
+}
+
+/// Replicas of a scenario without any detail, for the analyses that evaluate
+/// many of them.
+pub(crate) fn run_replicas(m: &CompiledModel, cfg: &RunConfig, ctl: &Control) -> Result<Vec<Replica>, String> {
+    parallel(cfg.max_threads, 0..cfg.replications, |r| run_replica(m, cfg, r, None, ctl))
+}
+
+/// Limits of the months within the measured time, from the end of the warm-up.
+/// Without dates, periods of four weeks. Empty when there is only one.
+fn period_limits(calendar: &Calendar, cfg: &RunConfig) -> Vec<(f64, String)> {
+    const DAY: f64 = 24.0 * HOUR;
+    let (from, to) = (cfg.warmup_sec, cfg.warmup_sec + cfg.horizon_sec);
+    let first = calendar.start_date.as_deref().filter(|_| calendar.enabled).and_then(crate::calendar::parse_date);
+    let mut out = vec![(from, String::new())];
+    if let Some(first) = first {
+        let midnight = first as f64 * DAY + calendar.start_hour * HOUR;
+        let (mut y, mut m, _) = crate::calendar::civil_from_days(((midnight + from + 1e-6) / DAY).floor() as i64);
+        out[0].1 = format!("{y:04}-{m:02}");
+        loop {
+            (y, m) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+            let t = crate::calendar::days_from_civil(y, m, 1) as f64 * DAY - midnight;
+            if t >= to - 1.0 {
+                break;
+            }
+            out.push((t, format!("{y:04}-{m:02}")));
+        }
+    } else {
+        let mut t = from + 28.0 * DAY;
+        while t < to - 1.0 {
+            out.push((t, String::new()));
+            t += 28.0 * DAY;
+        }
+    }
+    if out.len() < 2 || cfg.horizon_sec < 28.0 * DAY {
+        return Vec::new();
+    }
+    out.push((to, String::new()));
+    out
 }
 
 fn estimate(values: impl Iterator<Item = f64>) -> Estimate {
@@ -441,13 +624,77 @@ fn band(reps: &[Replica], k: usize) -> Band {
     b
 }
 
-pub(crate) fn aggregate(
+/// Mean evolution of the blocks that have a capacity or a waiting line.
+fn node_series(m: &CompiledModel, sc: &Scenario, areas: &[[f64; 3]], replicas: usize, width: f64) -> Vec<NodeSeries> {
+    let n = sc.nodes.len();
+    let share = |i: usize, f: fn(&[f64; 3], f64) -> f64| -> Vec<f64> {
+        areas.iter().skip(i).step_by(n).map(|a| round4(f(a, replicas as f64 * width))).collect()
+    };
+    (0..n)
+        .filter_map(|i| {
+            let staffed = matches!(m.nodes[i].kind, CKind::Server(_) | CKind::Pool);
+            let waiting = share(i, |a, t| a[2] / t);
+            if !staffed && (matches!(m.nodes[i].kind, CKind::Source(_)) || waiting.iter().all(|w| *w == 0.0)) {
+                return None;
+            }
+            let utilization = if staffed { share(i, |a, _| if a[1] > 0.0 { a[0] / a[1] } else { 0.0 }) } else { Vec::new() };
+            Some(NodeSeries { node_id: sc.nodes[i].id.clone(), utilization, waiting })
+        })
+        .collect()
+}
+
+/// Four significant digits: charts need no more, and files stay small.
+fn round4(v: f64) -> f64 {
+    if v == 0.0 || !v.is_finite() {
+        return 0.0;
+    }
+    let k = 10f64.powi(3 - v.abs().log10().floor() as i32);
+    (v * k).round() / k
+}
+
+fn week_map(w: &WaitMap, cfg: &RunConfig, replicas: usize) -> Option<WeekMap> {
+    let weeks = cfg.horizon_sec / WEEK * replicas as f64;
+    let slot = |i: usize| (w.count[i] > 0).then(|| round4(w.sum[i] / f64::from(w.count[i])));
+    w.count.iter().any(|c| *c > 0).then(|| WeekMap {
+        wait_sec: (0..SLOTS).map(slot).collect(),
+        entities: w.count.iter().map(|c| round4(f64::from(*c) / weeks)).collect(),
+    })
+}
+
+fn periods(limits: &[(f64, String)], reps: &[Replica]) -> Vec<Period> {
+    let ok: Vec<&Replica> = reps.iter().filter(|r| r.deadlock.is_none() && !r.unstable).collect();
+    limits
+        .windows(2)
+        .enumerate()
+        .map(|(i, w)| {
+            let total = |k: usize| estimate(ok.iter().map(|r| r.periods[i][k]));
+            let ratio = |a: usize, b: usize, by: f64| {
+                let e = estimate(ok.iter().map(|r| if r.periods[i][b] > 0.0 { by * r.periods[i][a] / r.periods[i][b] } else { f64::NAN }));
+                (e.n > 0).then_some(e)
+            };
+            Period {
+                month: w[0].1.clone(),
+                start_sec: w[0].0,
+                end_sec: w[1].0,
+                arrivals: total(0),
+                completed: total(1),
+                wait_mean: ratio(2, 1, 1.0),
+                lead_mean: ratio(3, 1, 1.0),
+                sla_pct: ratio(4, 5, 100.0),
+                abandoned: total(6),
+                total_cost: total(7),
+            }
+        })
+        .collect()
+}
+
+fn aggregate(
     sc: &Scenario,
     m: &CompiledModel,
     cfg: &RunConfig,
     reps: &[Replica],
-    sketches: &(Sketch, Sketch),
-    elapsed_ms: u64,
+    merged: &Merged,
+    limits: &[(f64, String)],
 ) -> MonteCarloResult {
     let kpis: BTreeMap<String, Estimate> = KPIS
         .iter()
@@ -499,22 +746,27 @@ pub(crate) fn aggregate(
         kpis,
         bottlenecks: diagnose(sc, m, &nodes),
         nodes,
-        lead_histogram: sketches.0.histogram(HISTOGRAM_BINS),
-        wait_histogram: sketches.1.histogram(HISTOGRAM_BINS),
+        lead_histogram: merged.lead.histogram(HISTOGRAM_BINS),
+        wait_histogram: merged.wait.histogram(HISTOGRAM_BINS),
         series: Series {
             bucket_sec: (cfg.warmup_sec + cfg.horizon_sec) / SERIES_BUCKETS as f64,
             wip: band(reps, 0),
             waiting: band(reps, 1),
             throughput_per_hour: band(reps, 2),
             wait_sec: band(reps, 3),
+            nodes: node_series(m, sc, &merged.nodes, reps.len(), (cfg.warmup_sec + cfg.horizon_sec) / SERIES_BUCKETS as f64),
         },
+        week: week_map(&merged.week, cfg, reps.len()),
+        periods: periods(limits, reps),
+        warmup: None,
+        precision: None,
         sla_target_sec: sla.is_finite().then_some(sla),
         events: reps.iter().map(|r| r.events).sum(),
         unstable_replications: reps.iter().filter(|r| r.unstable).count() as u32,
         deadlock,
         warnings,
         engine_bytes: reps.iter().map(|r| r.bytes).max().unwrap_or(0),
-        elapsed_ms,
+        elapsed_ms: 0,
     }
 }
 
@@ -569,26 +821,121 @@ fn warnings(
     out
 }
 
-/// Runs a scenario and also returns the per-replica indicators.
-pub(crate) fn run_detailed(
-    sc: &Scenario,
-    calendar: &Calendar,
-    cfg: &RunConfig,
-    ctl: &Control,
-) -> Result<(MonteCarloResult, Vec<Replica>), String> {
-    check_config(cfg)?;
-    let m = CompiledModel::new(sc, calendar)?;
-    let t0 = std::time::Instant::now();
-    let sketches = Mutex::new((Sketch::default(), Sketch::default()));
-    let reps = run_replicas(&m, cfg, SERIES_BUCKETS, Some(&sketches), ctl)?;
-    let sketches = sketches.into_inner().map_err(|_| "worker failure".to_string())?;
-    let mut res = aggregate(sc, &m, cfg, &reps, &sketches, t0.elapsed().as_millis() as u64);
-    res.model = crate::study::fingerprint(sc, calendar);
-    Ok((res, reps))
+/// Monte Carlo experiment that can grow, to reach a precision or to match the
+/// replications of other scenarios.
+pub(crate) struct Runner<'a> {
+    sc: &'a Scenario,
+    calendar: &'a Calendar,
+    cfg: RunConfig,
+    warmup: Option<Warmup>,
+    m: CompiledModel,
+    limits: Vec<(f64, String)>,
+    merged: Merged,
+    pub reps: Vec<Replica>,
+    ctl: &'a Control,
+    elapsed: std::time::Duration,
+}
+
+impl<'a> Runner<'a> {
+    /// The warm-up must be already resolved.
+    pub fn new(sc: &'a Scenario, calendar: &'a Calendar, cfg: &RunConfig, warmup: Option<Warmup>, ctl: &'a Control) -> Result<Self, String> {
+        check_config(cfg)?;
+        let m = CompiledModel::new(sc, calendar)?;
+        ctl.expect(u64::from(cfg.precision.as_ref().map_or(cfg.replications, |p| p.max_replications)));
+        Ok(Self {
+            sc,
+            calendar,
+            limits: period_limits(calendar, cfg),
+            cfg: cfg.clone(),
+            warmup,
+            m,
+            merged: Merged::default(),
+            reps: Vec::new(),
+            ctl,
+            elapsed: std::time::Duration::ZERO,
+        })
+    }
+
+    pub fn extend_to(&mut self, n: u32) -> Result<(), String> {
+        let t0 = std::time::Instant::now();
+        let limits: Vec<f64> = self.limits.iter().map(|l| l.0).collect();
+        while (self.reps.len() as u32) < n {
+            let from = self.reps.len() as u32;
+            let run = |r| run_replica(&self.m, &self.cfg, r, Some(&limits), self.ctl);
+            let mut chunk = parallel(self.cfg.max_threads, from..n.min(from + CHUNK), run)?;
+            for r in &mut chunk {
+                if let Some(d) = r.detail.take() {
+                    self.merged.add(&d);
+                }
+            }
+            self.reps.append(&mut chunk);
+        }
+        self.elapsed += t0.elapsed();
+        Ok(())
+    }
+
+    /// Half-width of the chosen indicator as a percentage of its mean.
+    fn reached(&self, p: &Precision) -> Option<f64> {
+        let k = KPIS.iter().position(|k| *k == p.kpi)?;
+        let e = estimate(self.reps.iter().map(|r| r.kpis[k]));
+        let half = 0.5 * (e.ci_high - e.ci_low);
+        if e.n < 2 {
+            None
+        } else if half <= 0.0 {
+            Some(0.0)
+        } else {
+            Some(100.0 * half / e.mean.abs())
+        }
+    }
+
+    /// Replications to reach the target precision; nothing when it is enough.
+    pub fn wants(&self) -> Option<u32> {
+        let p = self.cfg.precision.as_ref()?;
+        let n = self.reps.len() as u32;
+        if n >= p.max_replications {
+            return None;
+        }
+        if n < MIN_FOR_PRECISION {
+            return Some(MIN_FOR_PRECISION.min(p.max_replications));
+        }
+        let now = self.reached(p)?;
+        if now <= p.relative_pct {
+            return None;
+        }
+        // The width falls with the square root of the number of replications.
+        let more = f64::from(n) * (now / p.relative_pct).powi(2) * 1.05;
+        Some((more.min(3.0 * f64::from(n)).ceil() as u32).max(n + 5).min(p.max_replications))
+    }
+
+    pub fn finish(self) -> (MonteCarloResult, Vec<Replica>) {
+        let cfg = RunConfig { replications: self.reps.len() as u32, ..self.cfg.clone() };
+        let mut res = aggregate(self.sc, &self.m, &cfg, &self.reps, &self.merged, &self.limits);
+        res.model = crate::study::fingerprint(self.sc, self.calendar);
+        res.elapsed_ms = self.elapsed.as_millis() as u64;
+        if self.warmup.as_ref().is_some_and(|w| !w.settles) {
+            res.warnings.push(RunWarning { code: WarningCode::NotSettled, node_id: None, value: 0.0 });
+        }
+        res.warmup = self.warmup.clone();
+        res.precision = cfg.precision.as_ref().map(|p| {
+            let reached_pct = self.reached(p);
+            PrecisionReport { reached_pct, met: reached_pct.is_some_and(|r| r <= p.relative_pct) }
+        });
+        if let Some(p) = res.precision.as_ref().filter(|p| !p.met) {
+            res.warnings.push(RunWarning { code: WarningCode::Imprecise, node_id: None, value: p.reached_pct.unwrap_or(0.0) });
+        }
+        (res, self.reps)
+    }
 }
 
 /// Runs a Monte Carlo experiment on a scenario.
 pub fn run_monte_carlo(sc: &Scenario, calendar: &Calendar, cfg: &RunConfig, ctl: &Control) -> Result<MonteCarloResult, String> {
-    ctl.expect(u64::from(cfg.replications));
-    run_detailed(sc, calendar, cfg, ctl).map(|r| r.0)
+    check_config(cfg)?;
+    let (cfg, warmup) = warmup::resolve([sc], calendar, cfg, ctl)?;
+    let mut run = Runner::new(sc, calendar, &cfg, warmup, ctl)?;
+    let mut next = Some(cfg.replications);
+    while let Some(n) = next {
+        run.extend_to(n)?;
+        next = run.wants();
+    }
+    Ok(run.finish().0)
 }

@@ -2,6 +2,8 @@
 
 use flowaxis_core::edit::{apply_edits, set_capacity, EditOp};
 use flowaxis_core::optimize::Variable;
+use flowaxis_core::sensitivity::{Factor, Parameter, SensitivityMode, SensitivityRequest};
+use flowaxis_core::sizing::SizingRequest;
 use flowaxis_core::templates::{build, Lang, Template};
 use flowaxis_core::*;
 use flowaxis_mcp::history::ChangeKind;
@@ -30,7 +32,7 @@ fn ui_edit(h: &Hub, id: &str, merge: Option<&str>, f: impl FnOnce(&mut Scenario)
     h.update_scenario(id, s.nodes, s.edges, s.schedules, merge.map(Into::into)).unwrap();
 }
 fn short() -> RunConfig {
-    RunConfig { horizon_sec: 20.0 * HOUR, warmup_sec: 0.0, replications: 3, seed: 1, max_threads: 0 }
+    RunConfig { horizon_sec: 20.0 * HOUR, warmup_sec: 0.0, replications: 3, seed: 1, ..Default::default() }
 }
 
 #[test]
@@ -176,6 +178,7 @@ fn analyses_travel_with_the_document_and_know_when_they_are_old() {
         max_budget: None,
         target_sla_sec: None,
         min_sla_pct: None,
+        constraints: vec![],
         run: short(),
         max_evaluations: None,
     };
@@ -221,4 +224,53 @@ fn edits_through_the_core_are_equivalent() {
     let (expected, _) = apply_edits(&scenario(&h, "base"), &ops).unwrap();
     let id = h.remote_edit(None, &ops).unwrap().scenario_id;
     assert_eq!(scenario(&h, &id).nodes, expected.nodes);
+}
+
+#[test]
+fn a_shift_proposal_becomes_a_scenario() {
+    let h = hub();
+    let run = RunConfig { replications: 4, horizon_sec: 7.0 * 86400.0, ..RunConfig::default() };
+    assert!(h.apply_sizing("x", Origin::Ui).is_err(), "there is no proposal yet");
+    let req = SizingRequest { node_id: "boxes".into(), target_wait_sec: 1800.0, target_level_pct: 80.0, max_units: 12, run: run.clone(), ..SizingRequest::default() };
+    let r = h.size_shifts("base", &req, Origin::Ui).unwrap();
+    let id = h.apply_sizing("Turnos", Origin::Ui).unwrap();
+    let sc = scenario(&h, &id);
+    assert_eq!((sc.name.as_str(), sc.origin), ("Turnos", ScenarioOrigin::Optimizer));
+    let used = sc.nodes.iter().find(|n| n.id == "boxes").and_then(|n| match &n.kind {
+        NodeKind::Server(s) => s.schedule_id.clone(),
+        NodeKind::ResourcePool(p) => p.schedule_id.clone(),
+        _ => None,
+    });
+    let shift = sc.schedules.iter().find(|s| Some(&s.id) == used.as_ref()).expect("its own schedule");
+    assert_eq!(shift.values.iter().map(|v| *v as u32).collect::<Vec<_>>(), r.units);
+    h.undo().unwrap();
+    assert!(h.view().unwrap().project.scenarios.iter().all(|s| s.id != id));
+
+    let req = SensitivityRequest {
+        mode: SensitivityMode::Tornado,
+        parameters: vec![Parameter { factor: Factor::Arrivals, target: String::new(), low: 0.9, high: 1.1, steps: 0 }],
+        run,
+    };
+    h.sensitivity("base", &req, Origin::Ui).unwrap();
+    let text = persist::to_json(&h.view().unwrap().project).unwrap();
+    let h = Hub::new(persist::from_json(&text).unwrap(), Arc::new(NullSink));
+    let stale = || {
+        let s = h.view().unwrap().project.studies;
+        (s.sizing.unwrap().stale, s.sensitivity.unwrap().stale)
+    };
+    assert_eq!(stale(), (false, false));
+    let mut settings = h.view().unwrap().project.settings;
+    settings.calendar.start_day = 5;
+    h.update_meta(h.view().unwrap().project.meta, settings).unwrap();
+    assert_eq!(stale(), (true, true));
+}
+
+#[test]
+fn theory_and_summary_follow_the_results() {
+    let h = hub();
+    let c = h.check_theory("base").unwrap();
+    assert!(c.found.is_none() && !c.obstacles.is_empty(), "the clinic is not a simple queue");
+    assert!(h.summary("base", Lang::Es).unwrap().is_empty());
+    h.run_monte_carlo("base", &short(), Origin::Ui).unwrap();
+    assert!(!h.summary("base", Lang::En).unwrap().is_empty());
 }

@@ -108,7 +108,7 @@ impl LiveSim {
             categories: m.categories.clone(),
         };
         let n = m.nodes.len();
-        let engine = Engine::new(m, &EngineOptions { seed, replica: 0, warmup_sec: warmup, series: None, trace_moves: MOVES });
+        let engine = Engine::new(m, &EngineOptions { seed, replica: 0, warmup_sec: warmup, trace_moves: MOVES, ..Default::default() });
         Ok(Self { engine, index, heat: vec![0.0; n], last: vec![[0.0; 3]; n], last_time: 0.0, paths: HashMap::new(), smoothing })
     }
     pub fn index(&self) -> &LiveIndex {

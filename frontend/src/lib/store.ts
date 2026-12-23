@@ -8,6 +8,7 @@ import { camera } from "../studio/camera";
 import { createStore, useStore } from "./create";
 import { translate, type Key } from "./i18n";
 import { ipc } from "./ipc";
+import { forgetForms } from "./kept";
 import { hud, live, onFrame, setLiveIndex } from "./live";
 import { pruneGraph } from "./model";
 import type {
@@ -32,7 +33,8 @@ import type {
   TemplateInfo,
 } from "./types";
 
-export type View = "studio" | "monte_carlo" | "compare" | "optimize" | "resources" | "settings";
+export type View = "studio" | "monte_carlo" | "compare" | "optimize" | "analysis" | "resources" | "settings";
+export type AnalysisTab = "sensitivity" | "shifts" | "fit" | "queues";
 export interface Selection {
   nodes: string[];
   edges: string[];
@@ -62,6 +64,7 @@ export interface State {
   /** Unsaved changes and what can be undone, as told by the core. */
   status: DocumentStatus;
   view: View;
+  analysis: AnalysisTab;
   /** Start screen shown over the open project; always there without one. */
   home: HomeSection | null;
   library: Library;
@@ -97,6 +100,7 @@ export const store = createStore<State>({
   path: null,
   status: { dirty: false, undo: null, redo: null, mcp_undo: 0 },
   view: "studio",
+  analysis: "sensitivity",
   home: null,
   library: { recents: [], recoveries: [], templates: [] },
   finder: null,
@@ -302,6 +306,7 @@ export const redo = () => travel(ipc.redo);
 
 export const select = (selection: Selection) => store.set({ selection });
 export const setView = (view: View) => store.set({ view });
+export const openAnalysis = (analysis: AnalysisTab) => store.set({ analysis, view: "analysis", home: null });
 
 // ----------------------------------------------------------------- scenarios
 
@@ -385,6 +390,7 @@ async function guarded(proceed: () => void) {
 }
 function opened(v: ProjectView) {
   camera.fit = true;
+  forgetForms();
   store.set({ scheduleId: null, home: null, dialog: null, view: "studio" });
   applyView(v, false);
   void refreshLibrary();
@@ -471,6 +477,15 @@ async function job(f: () => Promise<void>) {
 export const runMonteCarlo = (...a: Parameters<typeof ipc.monteCarlo>) => job(() => ipc.monteCarlo(...a));
 export const runCompare = (...a: Parameters<typeof ipc.compare>) => job(() => ipc.compare(...a));
 export const runOptimize = (...a: Parameters<typeof ipc.optimize>) => job(() => ipc.optimize(...a));
+export const runSensitivity = (...a: Parameters<typeof ipc.sensitivity>) => job(() => ipc.sensitivity(...a));
+export const runSizing = (...a: Parameters<typeof ipc.sizeShifts>) => job(() => ipc.sizeShifts(...a));
+/** Creates a scenario with the proposed shifts and opens it. */
+export const applySizing = (name: string) =>
+  run(async () => {
+    const id = await ipc.applySizing(name);
+    await refresh();
+    return id;
+  });
 export const cancelJob = () => void ipc.cancelJob().catch(fail);
 
 export const liveControl = (a: Parameters<typeof ipc.live>[0]) => void run(() => ipc.live(a));
@@ -511,6 +526,7 @@ function onHub(e: HubEvent) {
       return;
     case "comparison":
     case "optimization":
+    case "analysis":
       // The outcome is part of the document.
       void refresh();
       return;

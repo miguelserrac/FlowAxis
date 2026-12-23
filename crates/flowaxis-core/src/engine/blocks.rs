@@ -37,9 +37,7 @@ impl Engine {
         self.nodes[node as usize].queue.remove(&(key, ent));
         self.add(node, C::Waiting, -1);
         self.waiting_total -= 1;
-        let a = &mut self.acc[node as usize];
-        a.wait_sum += waited;
-        a.wait_count += 1;
+        self.waited(node, waited);
     }
 
     // ------------------------------------------------------------------ delays

@@ -8,6 +8,10 @@ export interface RunConfig {
   replications: number;
   seed: number;
   max_threads: number;
+  /** The warm-up is found in a pilot run; `warmup_sec` is then ignored. */
+  auto_warmup?: boolean;
+  /** Replications are added until the interval is narrow enough. */
+  precision?: { kpi: KpiName; relative_pct: number; max_replications: number };
 }
 export interface SpecialDay {
   /** YYYY-MM-DD, or MM-DD to repeat it every year. */
@@ -327,9 +331,30 @@ export interface Band {
   p90: number[];
 }
 export interface RunWarning {
-  code: "deadlock" | "unstable" | "sustained_growth" | "unfinished";
+  code: "deadlock" | "unstable" | "sustained_growth" | "unfinished" | "not_settled" | "imprecise";
   node_id?: string;
   value: number;
+}
+export interface NodeSeries {
+  node_id: string;
+  /** Share of the open capacity in use, 0 to 1; empty without capacity. */
+  utilization: number[];
+  waiting: number[];
+}
+/** One month, or four weeks when the calendar has no dates. */
+export interface Period {
+  month?: string;
+  start_sec: number;
+  end_sec: number;
+  arrivals: Estimate;
+  completed: Estimate;
+  wait_mean?: Estimate;
+  lead_mean?: Estimate;
+}
+export interface Finding {
+  tone: "info" | "good" | "warn" | "bad";
+  text: string;
+  node_id?: string;
 }
 export interface MonteCarloResult {
   scenario_id: string;
@@ -339,7 +364,12 @@ export interface MonteCarloResult {
   bottlenecks: Bottleneck[];
   lead_histogram: Histogram;
   wait_histogram: Histogram;
-  series: { bucket_sec: number; wip: Band; waiting: Band; throughput_per_hour: Band; wait_sec: Band };
+  series: { bucket_sec: number; wip: Band; waiting: Band; throughput_per_hour: Band; wait_sec: Band; nodes?: NodeSeries[] };
+  /** Mean wait by hour of the week of arrival, slot 0 = Monday 00:00. */
+  week?: { wait_sec: (number | null)[]; entities: number[] };
+  periods?: Period[];
+  warmup?: { warmup_sec: number; settles: boolean };
+  precision?: { reached_pct?: number; met: boolean };
   sla_target_sec?: number;
   events: number;
   unstable_replications: number;
@@ -376,11 +406,20 @@ export interface Comparison {
   }[];
 }
 
+export type NodeMetric = "utilization" | "waiting" | "wait_sec";
+/** Limit on an indicator of the system or, with a block, on one of its own. */
+export interface Constraint {
+  metric: KpiName | NodeMetric;
+  node_id?: string;
+  min?: number;
+  max?: number;
+}
 export interface OptimizeRequest {
   variables: { node_id: string; min: number; max: number }[];
   max_budget?: number;
   target_sla_sec?: number;
   min_sla_pct?: number;
+  constraints: Constraint[];
   run: RunConfig;
   max_evaluations?: number;
 }
@@ -396,6 +435,8 @@ export interface Candidate {
   pareto_wait: boolean;
   pareto_sla: boolean;
   feasible: boolean;
+  /** Value of each constraint of the request. */
+  measures?: (number | null)[];
   failed_replications: number;
 }
 export interface OptimizeResult {
@@ -404,8 +445,142 @@ export interface OptimizeResult {
   current: number | null;
   recommended: number | null;
   cost_is_capacity: boolean;
+  constraints?: Constraint[];
   evaluations: number;
   elapsed_ms: number;
+}
+
+export type Factor = "arrivals" | "service_time" | "capacity" | "patience" | "setup_time" | "time_to_failure" | "repair_time" | "route_share";
+export interface Parameter {
+  factor: Factor;
+  /** Block or connection; empty for every source. */
+  target?: string;
+  low: number;
+  high: number;
+  steps: number;
+}
+export type SensitivityMode = "tornado" | "sweep" | "grid";
+export interface SensitivityRequest {
+  mode: SensitivityMode;
+  parameters: Parameter[];
+  run: RunConfig;
+}
+/** Mean and half-width of its interval. */
+export type Reading = [number, number];
+export interface SensitivityPoint {
+  values: (number | null)[];
+  readings: (Reading | null)[];
+  changes: (Reading | null)[];
+  failed_replications: number;
+}
+export interface SensitivityResult {
+  scenario_id: string;
+  mode: SensitivityMode;
+  parameters: Parameter[];
+  current: number[];
+  kpis: KpiName[];
+  base: SensitivityPoint;
+  points: SensitivityPoint[];
+  elapsed_ms: number;
+}
+
+export interface SizingRequest {
+  node_id: string;
+  target_wait_sec: number;
+  target_level_pct: number;
+  block_hours: number;
+  min_units: number;
+  max_units: number;
+  keep_closed: boolean;
+  run: RunConfig;
+}
+export interface Service {
+  level_pct: (number | null)[];
+  overall_pct: number;
+  wait_mean_sec: number;
+  unit_hours: number;
+  operating_cost_per_hour: number;
+  failed_replications: number;
+}
+export interface SizingResult {
+  scenario_id: string;
+  request: SizingRequest;
+  units: number[];
+  previous: number[];
+  demand: number[];
+  load: number[];
+  before: Service;
+  after: Service;
+  short: number[];
+  simulations: number;
+  elapsed_ms: number;
+}
+
+export type FitNote = "few_data" | "rounded" | "zeros" | "none_fits" | "constant";
+export interface FitCandidate {
+  distribution: Distribution;
+  log_likelihood: number;
+  aic: number;
+  ks: number;
+  ks_p: number;
+  ad: number;
+  ad_p: number;
+  verdict: "compatible" | "rejected";
+  density: number[];
+  quantiles: number[];
+}
+export interface FitReport {
+  count: number;
+  mean: number;
+  std_dev: number;
+  min: number;
+  p50: number;
+  p95: number;
+  max: number;
+  candidates: FitCandidate[];
+  empirical: Distribution;
+  notes: FitNote[];
+  bin_start: number;
+  bin_width: number;
+  bins: number[];
+  curve_x: number[];
+  observed: number[];
+}
+
+export type QueueModel = "m_mc" | "m_mc_k" | "erlang_b" | "erlang_a" | "m_g1";
+export interface QueueRequest {
+  model: QueueModel;
+  arrivals_per_hour: number;
+  service_mean_sec: number;
+  service_sd_sec: number;
+  servers: number;
+  capacity: number;
+  patience_mean_sec: number;
+  target_wait_sec: number;
+  target_level_pct?: number;
+}
+export interface QueueReport {
+  rho: number;
+  stable: boolean;
+  utilization: number;
+  wait_probability: number;
+  queue_mean: number;
+  system_mean: number;
+  wait_mean_sec: number;
+  lead_mean_sec: number;
+  lost_pct: number;
+  throughput_per_hour: number;
+  level_pct?: number;
+  states: number[];
+  servers_needed?: number;
+}
+export type Obstacle = "shape" | "arrivals" | "discipline" | "service" | "station" | "patience" | "mixed" | "calendar";
+export type ContrastMetric = "utilization" | "queue_mean" | "wait_mean_sec" | "system_mean" | "lost_pct" | "throughput_per_hour";
+export interface TheoryCheck {
+  found?: { request: QueueRequest; queue_id?: string; station_id: string };
+  obstacles: Obstacle[];
+  contrast: { metric: ContrastMetric; theory: number; simulated: Estimate; agrees: boolean }[];
+  error?: string;
 }
 
 export interface NodeFrame {
@@ -458,7 +633,7 @@ export interface LiveIndex {
 }
 
 export type Origin = "ui" | "mcp";
-export type JobKind = "monte_carlo" | "compare" | "optimize";
+export type JobKind = "monte_carlo" | "compare" | "optimize" | "sensitivity" | "sizing";
 export type HubEvent =
   | {
       type: "project_changed";
@@ -469,6 +644,7 @@ export type HubEvent =
   | { type: "monte_carlo"; data: { origin: Origin; scenario_id: string } }
   | { type: "comparison"; data: { origin: Origin; result: Study<Comparison> } }
   | { type: "optimization"; data: { origin: Origin; result: Study<OptimizeResult> } }
+  | { type: "analysis"; data: { origin: Origin; kind: JobKind } }
   | { type: "live_index"; data: LiveIndex }
   | { type: "live_unavailable"; data: { reason: string } }
   | { type: "mcp_activity"; data: { tool: string } };
@@ -498,6 +674,8 @@ export interface Study<T> {
 export interface Studies {
   comparison?: Study<Comparison>;
   optimization?: Study<OptimizeResult>;
+  sensitivity?: Study<SensitivityResult>;
+  sizing?: Study<SizingResult>;
 }
 export interface Preferences {
   lang: "es" | "en";

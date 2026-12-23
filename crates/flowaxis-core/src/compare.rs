@@ -1,8 +1,9 @@
 //! Scenario comparison with common random numbers and paired intervals.
 
 use crate::model::*;
-use crate::monte_carlo::{higher_is_better, run_detailed, Control, MonteCarloResult, KPIS};
+use crate::monte_carlo::{check_config, higher_is_better, Control, MonteCarloResult, Runner, KPIS};
 use crate::stats::Welford;
+use crate::warmup;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -74,11 +75,25 @@ pub fn compare_scenarios(scenarios: &[&Scenario], calendar: &Calendar, cfg: &Run
     if cfg.replications < 2 {
         return Err("a comparison needs at least 2 replications".into());
     }
-    ctl.expect(u64::from(cfg.replications) * scenarios.len() as u64);
+    check_config(cfg)?;
+    let named = |sc: &Scenario, e: String| format!("{}: {e}", sc.name);
+    let (cfg, warmup) = warmup::resolve(scenarios.iter().copied(), calendar, cfg, ctl)?;
+    let mut runs = Vec::new();
+    for sc in scenarios {
+        runs.push(Runner::new(sc, calendar, &cfg, warmup.clone(), ctl).map_err(|e| named(sc, e))?);
+    }
+    // The differences are paired: every scenario needs the same replications.
+    let mut next = Some(cfg.replications);
+    while let Some(n) = next {
+        for (run, sc) in runs.iter_mut().zip(scenarios) {
+            run.extend_to(n).map_err(|e| named(sc, e))?;
+        }
+        next = runs.iter().filter_map(Runner::wants).max();
+    }
     let mut items: Vec<ComparisonItem> = Vec::new();
     let mut base = Vec::new();
-    for sc in scenarios {
-        let (result, reps) = run_detailed(sc, calendar, cfg, ctl).map_err(|e| format!("{}: {e}", sc.name))?;
+    for (sc, run) in scenarios.iter().zip(runs) {
+        let (result, reps) = run.finish();
         let mut deltas = BTreeMap::new();
         if items.is_empty() {
             base = reps;
@@ -113,7 +128,8 @@ pub fn compare_scenarios(scenarios: &[&Scenario], calendar: &Calendar, cfg: &Run
         let diff = if items.is_empty() { Vec::new() } else { diff_scenarios(scenarios[0], sc) };
         items.push(ComparisonItem { scenario_id: sc.id.clone(), name: sc.name.clone(), result, deltas, diff });
     }
-    Ok(Comparison { config: cfg.clone(), items })
+    let config = items.first().map_or(cfg, |i| i.result.config.clone());
+    Ok(Comparison { config, items })
 }
 
 fn flatten(v: &Value, path: String, out: &mut BTreeMap<String, String>) {

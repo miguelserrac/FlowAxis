@@ -8,6 +8,8 @@ use crate::compare::Comparison;
 use crate::model::{Calendar, Project, Scenario};
 use crate::monte_carlo::Series;
 use crate::optimize::OptimizeResult;
+use crate::sensitivity::SensitivityResult;
+use crate::sizing::SizingResult;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -46,6 +48,9 @@ impl<T> Study<T> {
         let models = scenarios.into_iter().map(|s| (s.id.clone(), fingerprint(s, calendar))).collect();
         Self { at, stale: false, models, result }
     }
+    fn refresh(&mut self, now: &BTreeMap<String, String>) {
+        self.stale = self.models.iter().any(|(id, f)| now.get(id) != Some(f));
+    }
 }
 
 /// Latest outcome of each kind of analysis.
@@ -56,6 +61,10 @@ pub struct Studies {
     pub comparison: Option<Study<Comparison>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub optimization: Option<Study<OptimizeResult>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sensitivity: Option<Study<SensitivityResult>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sizing: Option<Study<SizingResult>>,
 }
 
 /// Removes what the comparison view does not show.
@@ -91,11 +100,8 @@ pub fn refresh_stale(p: &mut Project) {
     for s in &mut p.scenarios {
         s.result_stale = s.last_result.as_ref().is_some_and(|r| now.get(&s.id) != Some(&r.model));
     }
-    let stale = |models: &BTreeMap<String, String>| models.iter().any(|(id, f)| now.get(id) != Some(f));
-    if let Some(s) = &mut p.studies.comparison {
-        s.stale = stale(&s.models);
-    }
-    if let Some(s) = &mut p.studies.optimization {
-        s.stale = stale(&s.models);
-    }
+    p.studies.comparison.iter_mut().for_each(|s| s.refresh(&now));
+    p.studies.optimization.iter_mut().for_each(|s| s.refresh(&now));
+    p.studies.sensitivity.iter_mut().for_each(|s| s.refresh(&now));
+    p.studies.sizing.iter_mut().for_each(|s| s.refresh(&now));
 }

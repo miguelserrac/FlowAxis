@@ -3,11 +3,14 @@ import { ParetoChart, type ParetoAxis } from "../charts/charts";
 import { ChartCard, SERIES } from "../charts/plot";
 import { useFormat } from "../lib/format";
 import { useT } from "../lib/i18n";
+import { isNodeMetric, LIMIT_KPIS, measured, NODE_METRICS, unitOf } from "../lib/analysis";
+import { useKept } from "../lib/kept";
 import { capacityOf } from "../lib/model";
 import { cloneWithCapacity, runOptimize, setView, useApp, useScenario, useSettings } from "../lib/store";
-import type { Candidate, OptimizeResult, Scenario } from "../lib/types";
-import { Button, currencyUnit, cx, DurationInput, Empty, Field, NumberInput, Segmented } from "../ui/controls";
+import type { Candidate, Constraint, Node, OptimizeResult, Scenario } from "../lib/types";
+import { Button, currencyUnit, cx, DurationInput, Empty, Field, NumberInput, Segmented, Select } from "../ui/controls";
 import { Icon } from "../ui/icons";
+import { kpiText } from "./MonteCarlo";
 import { RunConfigBar } from "./RunConfigBar";
 
 interface Range {
@@ -15,6 +18,24 @@ interface Range {
   min: number;
   max: number;
 }
+
+interface Limit {
+  metric: Constraint["metric"];
+  node: string;
+  side: "max" | "min";
+  value: number;
+}
+interface Form {
+  ranges: Record<string, Range>;
+  budget?: number;
+  target?: number;
+  minSla: number;
+  limit: number;
+  limits: Limit[];
+}
+
+/** Units, or places of a queue with a limit. */
+const unitsOf = (sc: Scenario, n: Node) => (n.type === "queue" ? (n.config.capacity ?? null) : capacityOf(sc, n));
 
 export function Optimize() {
   const scenario = useScenario();
@@ -26,22 +47,23 @@ function Study({ scenario }: { scenario: Scenario }) {
   const t = useT();
   const settings = useSettings();
   const saved = useApp((s) => s.project?.studies.optimization);
-  const [ranges, setRanges] = useState<Record<string, Range>>({});
-  const [budget, setBudget] = useState<number>();
-  const [target, setTarget] = useState<number>();
-  const [minSla, setMinSla] = useState(95);
-  const [limit, setLimit] = useState(200);
-  const stations = scenario.nodes.filter((n) => n.type === "server" || n.type === "resource_pool");
-  const rangeOf = (id: string, index: number): Range => {
-    const n = scenario.nodes.find((x) => x.id === id);
-    const c = Math.max(1, Math.round((n && capacityOf(scenario, n)) ?? 1));
-    return ranges[id] ?? { on: index < 3, min: Math.max(1, c - 1), max: c + 3 };
+  const [form, setForm] = useKept<Form>(`optimize:${scenario.id}`, { ranges: {}, minSla: 95, limit: 200, limits: [] });
+  const { ranges, budget, target, minSla, limit, limits } = form;
+  const change = (c: Partial<Form>) => setForm({ ...form, ...c });
+  const stations = [
+    ...scenario.nodes.filter((n) => n.type === "server" || n.type === "resource_pool"),
+    ...scenario.nodes.filter((n) => n.type === "queue" && unitsOf(scenario, n) !== null),
+  ];
+  const rangeOf = (n: Node, index: number): Range => {
+    const c = Math.max(1, Math.round(unitsOf(scenario, n) ?? 1));
+    const near = n.type === "queue" ? { on: false, min: Math.max(1, Math.round(c / 2)), max: c * 2 } : { on: index < 3, min: Math.max(1, c - 1), max: c + 3 };
+    return ranges[n.id] ?? near;
   };
-  const variables = stations.map((n, i) => ({ n, r: rangeOf(n.id, i) }));
+  const variables = stations.map((n, i) => ({ n, r: rangeOf(n, i) }));
   const chosen = variables.filter((v) => v.r.on && v.r.max >= v.r.min);
   const combinations = chosen.reduce((a, v) => a * (v.r.max - v.r.min + 1), chosen.length ? 1 : 0);
   if (!settings) return null;
-  const set = (id: string, r: Range) => setRanges({ ...ranges, [id]: r });
+  const set = (id: string, r: Range) => change({ ranges: { ...ranges, [id]: r } });
   const result = saved?.result.scenario_id === scenario.id ? saved.result : null;
   return (
     <div className="view">
@@ -55,6 +77,7 @@ function Study({ scenario }: { scenario: Scenario }) {
             max_budget: budget,
             target_sla_sec: target,
             min_sla_pct: minSla,
+            constraints: limits.map((l) => ({ metric: l.metric, ...(isNodeMetric(l.metric) && { node_id: l.node }), [l.side]: l.value })),
             run: settings.run,
             max_evaluations: limit,
           })
@@ -88,18 +111,19 @@ function Study({ scenario }: { scenario: Scenario }) {
           </div>
           <div className="limits">
             <Field label={t("optimize.budget")} hint={t("optimize.budget_hint")}>
-              <NumberInput value={budget} unit={currencyUnit("h")} placeholder={t("optimize.none")} onClear={() => setBudget(undefined)} onChange={setBudget} />
+              <NumberInput value={budget} unit={currencyUnit("h")} placeholder={t("optimize.none")} onClear={() => change({ budget: undefined })} onChange={(v) => change({ budget: v })} />
             </Field>
             <Field label={t("optimize.target")} hint={t("optimize.target_hint")}>
-              <DurationInput value={target} min={0.001} placeholder={t("optimize.of_model")} onClear={() => setTarget(undefined)} onChange={setTarget} />
+              <DurationInput value={target} min={0.001} placeholder={t("optimize.of_model")} onClear={() => change({ target: undefined })} onChange={(v) => change({ target: v })} />
             </Field>
             <Field label={t("optimize.min_sla")}>
-              <NumberInput value={minSla} max={100} unit="%" onChange={setMinSla} />
+              <NumberInput value={minSla} max={100} unit="%" onChange={(v) => change({ minSla: v })} />
             </Field>
             <Field label={t("optimize.limit")} hint={t("optimize.limit_hint")}>
-              <NumberInput integer min={5} max={5000} value={limit} onChange={setLimit} />
+              <NumberInput integer min={5} max={5000} value={limit} onChange={(v) => change({ limit: v })} />
             </Field>
           </div>
+          <Limits scenario={scenario} value={limits} onChange={(v) => change({ limits: v })} />
           <p className="note padded">{t(combinations > limit ? "optimize.guided" : "optimize.exhaustive", { n: combinations })}</p>
         </aside>
         {result?.candidates.length ? (
@@ -110,6 +134,69 @@ function Study({ scenario }: { scenario: Scenario }) {
           </Empty>
         )}
       </div>
+    </div>
+  );
+}
+
+/** Limit in the natural unit of its indicator. */
+function LimitValue({ limit, onChange }: { limit: Limit; onChange: (v: number) => void }) {
+  const t = useT();
+  const label = t("optimize.limit_value");
+  switch (unitOf(limit.metric)) {
+    case "time":
+      return <DurationInput value={limit.value} label={label} onChange={onChange} />;
+    case "share":
+      return <NumberInput max={100} scale={0.01} unit="%" value={limit.value} label={label} onChange={onChange} />;
+    case "percent":
+      return <NumberInput max={100} unit="%" value={limit.value} label={label} onChange={onChange} />;
+    case "money":
+      return <NumberInput min={-1e12} unit={currencyUnit("h")} value={limit.value} label={label} onChange={onChange} />;
+    case "rate":
+      return <NumberInput unit="/h" value={limit.value} label={label} onChange={onChange} />;
+    case "number":
+      return <NumberInput value={limit.value} label={label} onChange={onChange} />;
+  }
+}
+const START: Record<ReturnType<typeof unitOf>, number> = { time: 600, share: 0.85, percent: 5, money: 100, rate: 10, number: 10 };
+const AT_LEAST: Constraint["metric"][] = ["throughput_per_hour", "net_per_hour"];
+
+function Limits({ scenario, value, onChange }: { scenario: Scenario; value: Limit[]; onChange: (v: Limit[]) => void }) {
+  const t = useT();
+  const set = (i: number, c: Partial<Limit>) => onChange(value.map((l, k) => (k === i ? { ...l, ...c } : l)));
+  const metrics = [...LIMIT_KPIS, ...NODE_METRICS.filter((m) => measured(scenario, m).length)];
+  const name = (m: Constraint["metric"]) => (isNodeMetric(m) ? t(`metric.${m}`) : t(`kpi.${m}`));
+  const start = (metric: Constraint["metric"]): Limit => ({ metric, node: isNodeMetric(metric) ? measured(scenario, metric)[0].id : "", side: AT_LEAST.includes(metric) ? "min" : "max", value: START[unitOf(metric)] });
+  return (
+    <div className="constraints">
+      <span className="field-label" title={t("optimize.limits_hint")}>
+        {t("optimize.limits")}
+      </span>
+      {value.map((l, i) => (
+        <div className="sub-card" key={i}>
+          <div className="row">
+            <Select label={t("mc.indicator")} value={l.metric} options={metrics.map((m) => ({ value: m, label: name(m) }))} onChange={(m) => set(i, start(m))} />
+            <Button icon="close" kind="ghost" small title={t("action.remove")} onClick={() => onChange(value.filter((_, k) => k !== i))} />
+          </div>
+          {isNodeMetric(l.metric) && <Select label={t("sens.block")} value={l.node} options={measured(scenario, l.metric).map((n) => ({ value: n.id, label: n.name }))} onChange={(node) => set(i, { node })} />}
+          <div className="grid-2">
+            <Select
+              label={t("optimize.limit_side")}
+              value={l.side}
+              options={[
+                { value: "max", label: t("optimize.at_most") },
+                { value: "min", label: t("optimize.at_least") },
+              ]}
+              onChange={(side) => set(i, { side })}
+            />
+            <LimitValue limit={l} onChange={(v) => set(i, { value: v })} />
+          </div>
+        </div>
+      ))}
+      {value.length < 8 && (
+        <Button icon="plus" small onClick={() => onChange([...value, start("wait_p95")])}>
+          {t("optimize.add_limit")}
+        </Button>
+      )}
     </div>
   );
 }
@@ -217,6 +304,26 @@ function Results({ result, scenario, stale }: { result: OptimizeResult; scenario
               <span>{t("kpi.throughput")}</span>
               <b>{f.num(pick.throughput_per_hour)}/h</b>
             </div>
+            {result.constraints?.map((c, i) => {
+              const v = pick.measures?.[i] ?? undefined;
+              const text = (x: number | undefined) => (isNodeMetric(c.metric) ? (x === undefined ? "–" : c.metric === "utilization" ? f.pct(x * 100) : c.metric === "wait_sec" ? f.dur(x) : f.num(x)) : kpiText(c.metric, x, f));
+              const ok = (v ?? 0) <= (c.max ?? Infinity) + 1e-9 && (v ?? 0) >= (c.min ?? -Infinity) - 1e-9;
+              return (
+                <div className="figure" key={i}>
+                  <span>
+                    <i className={ok ? "ok" : "bad"} />
+                    {isNodeMetric(c.metric) ? `${names.get(c.node_id ?? "") ?? c.node_id} · ${t(`metric.${c.metric}`)}` : t(`kpi.${c.metric}`)}
+                  </span>
+                  <b>
+                    {text(v)}
+                    <small>
+                      {" "}
+                      {c.max !== undefined ? `≤ ${text(c.max)}` : `≥ ${text(c.min)}`}
+                    </small>
+                  </b>
+                </div>
+              );
+            })}
           </div>
         </section>
       )}

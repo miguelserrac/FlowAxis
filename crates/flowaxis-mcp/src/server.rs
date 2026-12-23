@@ -256,7 +256,9 @@ impl FlowServer {
         let c = RunConfig {
             horizon_sec: h.unwrap_or(base.horizon_sec),
             warmup_sec: w.unwrap_or(base.warmup_sec),
+            auto_warmup: base.auto_warmup && w.is_none(),
             replications: n.unwrap_or(base.replications),
+            precision: base.precision.clone().filter(|_| n.is_none()),
             seed: seed.unwrap_or(base.seed),
             max_threads: base.max_threads,
         };
@@ -510,6 +512,7 @@ impl FlowServer {
             max_budget: p.max_budget,
             target_sla_sec: p.target_sla_sec,
             min_sla_pct: None,
+            constraints: vec![],
             run,
             max_evaluations: None,
         };

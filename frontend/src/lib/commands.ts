@@ -13,6 +13,7 @@ import {
   closeProject,
   liveControl,
   newProject,
+  openAnalysis,
   openProject,
   quit,
   redo,
@@ -24,6 +25,7 @@ import {
   store,
   toast,
   undo,
+  type AnalysisTab,
   type Dialog,
   type HomeSection,
   type State,
@@ -54,6 +56,7 @@ const idle = (s: State) => project(s) && !s.job;
 
 const home = (section: HomeSection) => () => store.set({ home: section });
 const dialog = (type: "properties" | "versions" | "shortcuts" | "about") => () => store.set({ dialog: { type } as Dialog });
+const analysis = (tab: AnalysisTab): Pick<Command, "enabled" | "run"> => ({ enabled: project, run: () => openAnalysis(tab) });
 const show = (view: View, n: number): Command => ({
   label: `view.${view}`,
   icon: view,
@@ -111,7 +114,8 @@ const table = {
   "view.monte_carlo": show("monte_carlo", 2),
   "view.compare": show("compare", 3),
   "view.optimize": show("optimize", 4),
-  "view.resources": show("resources", 5),
+  "view.analysis": show("analysis", 5),
+  "view.resources": show("resources", 6),
   "view.palette": { label: "cmd.palette", icon: "search", keys: "Ctrl+K", typing: true, run: () => store.set({ finder: "commands" }) },
   "view.left": { label: "cmd.left", keys: "Ctrl+B", enabled: project, checked: (s) => s.leftOpen, run: () => store.set((s) => ({ leftOpen: !s.leftOpen })) },
   "view.right": { label: "cmd.right", keys: "Ctrl+I", enabled: studio, checked: (s) => s.rightOpen, run: () => store.set((s) => ({ rightOpen: !s.rightOpen })) },
@@ -145,6 +149,10 @@ const table = {
   "sim.optimize": { label: "cmd.optimize", icon: "optimize", enabled: project, run: () => setView("optimize") },
 
   // ------------------------------------------------------------------ tools
+  "tools.fit": { label: "cmd.fit", icon: "fit_curve", ...analysis("fit") },
+  "tools.queues": { label: "cmd.queues", icon: "queue", ...analysis("queues") },
+  "tools.shifts": { label: "cmd.shifts", icon: "resources", ...analysis("shifts") },
+  "tools.sensitivity": { label: "cmd.sensitivity", icon: "analysis", ...analysis("sensitivity") },
   "tools.mcp": { label: "cmd.mcp", icon: "mcp", run: () => (store.get().project ? store.set({ home: null, view: "settings" }) : store.set({ home: "settings" })) },
 
   // ------------------------------------------------------------------- help
@@ -209,6 +217,7 @@ export const MENUS: MenuSpec[] = [
       "view.monte_carlo",
       "view.compare",
       "view.optimize",
+      "view.analysis",
       "view.resources",
       "-",
       "view.palette",
@@ -229,7 +238,7 @@ export const MENUS: MenuSpec[] = [
     label: "menu.simulation",
     items: ["sim.play", "sim.step", "sim.reset", { label: "live.speed", list: "speeds" }, "-", "sim.monte_carlo", "sim.compare", "sim.optimize"],
   },
-  { label: "menu.tools", items: ["tools.mcp"] },
+  { label: "menu.tools", items: ["tools.fit", "tools.queues", "tools.shifts", "tools.sensitivity", "-", "tools.mcp"] },
   { label: "menu.help", items: ["help.shortcuts", "-", "help.updates", "help.about"] },
 ];
 
