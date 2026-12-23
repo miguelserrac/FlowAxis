@@ -215,6 +215,7 @@ export const es = {
   "server.units": "Unidades",
   "server.resource_priority": "Prioridad al pedir recursos",
   "pool.units": "Unidades",
+  "pool.fixed_cost": "Coste fijo",
   "pool.used_by": "Usado por",
   "pool.unused": "Ningún bloque lo usa",
   "sink.exit": "Salida",

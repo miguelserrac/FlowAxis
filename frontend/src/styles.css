@@ -346,6 +346,7 @@ main {
 }
 .clock {
   display: inline-flex;
+  flex: none;
   align-items: center;
   gap: 8px;
   min-width: 188px;
@@ -2050,6 +2051,18 @@ progress::-webkit-progress-value {
 .data.form .select {
   width: 170px;
 }
+.data.form td:nth-child(5) {
+  white-space: normal;
+}
+@media (max-width: 1220px) {
+  .data.form .input {
+    width: 70px;
+  }
+  .data.form td:first-child .input,
+  .data.form .select {
+    width: 140px;
+  }
+}
 .row-buttons {
   display: flex;
   justify-content: flex-end;
@@ -2523,6 +2536,11 @@ progress::-webkit-progress-value {
 .chart .point-label,
 .chart .row-label {
   fill: var(--text-2);
+}
+.chart .point-label {
+  paint-order: stroke;
+  stroke: var(--panel);
+  stroke-width: 3px;
 }
 .chart .value-label {
   fill: var(--text);

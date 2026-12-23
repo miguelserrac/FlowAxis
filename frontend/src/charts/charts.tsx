@@ -382,6 +382,9 @@ export function ParetoChart({ result, axis, selected, onSelect }: { result: Opti
       </text>
     );
   };
+  // Above the frontier there is room, unless the current one is already there.
+  const [best, now] = [result.recommended, result.current].map((i) => (i === null ? undefined : cs[i]));
+  const crowded = !!best && !!now && best !== now && Math.abs(px(best) - px(now)) < 110 && Math.abs(py(best) - py(now)) < 18;
   return (
     <div className="chart" ref={ref}>
       {width > 0 && (
@@ -404,7 +407,7 @@ export function ParetoChart({ result, axis, selected, onSelect }: { result: Opti
           {selected !== null && cs[selected] && dot(selected, 10, "point selected")}
           {hover !== null && dot(hover, 9, "point hover")}
           {result.current !== result.recommended && special(result.current, t("optimize.current"), -9)}
-          {special(result.recommended, t("optimize.recommended"), 18)}
+          {special(result.recommended, t("optimize.recommended"), crowded ? 18 : -9)}
           <XAxis
             x={x}
             y={height - bottom}

@@ -55,7 +55,7 @@ function Pools({ scenario }: { scenario: Scenario }) {
           <table className="data form">
             <thead>
               <tr>
-                {["field.name", "resources.availability", "pool.units", "cost.fixed_per_hour", "pool.used_by", "telemetry.utilization"].map((k) => (
+                {["field.name", "resources.availability", "pool.units", "pool.fixed_cost", "pool.used_by", "telemetry.utilization"].map((k) => (
                   <th key={k}>{t(k as "field.name")}</th>
                 ))}
                 <th />

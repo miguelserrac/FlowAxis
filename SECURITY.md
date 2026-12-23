@@ -12,12 +12,12 @@ the newest version before reporting.
 
 | Area | How it works |
 | --- | --- |
-| **Network** | FlowAxis makes no outgoing connections: no telemetry, no accounts and no external services. The only open port is the local MCP server. The installer downloads the Microsoft WebView2 runtime when Windows does not have it. |
+| **Network** | FlowAxis makes no outgoing connections: no telemetry, no accounts and no external services. *Check for updates* only opens the releases page in your browser, when you ask for it. The only open port is the local MCP server. The installer downloads the Microsoft WebView2 runtime when Windows does not have it. |
 | **MCP server** | Listens strictly on `127.0.0.1` and can be turned off in Settings. Requests with a foreign `Host` header and requests sent by web pages (`Origin`) are rejected. Any local program of your user can reach it, as with any loopback service. |
-| **MCP tools** | Typed and validated: there is **no arbitrary code execution**, no shell and no access to files outside the open project. Batches of edits are atomic, the locked Base scenario is never modified (edits go to a variant) and every change can be undone. |
-| **Models** | A `.flowaxis` project is plain JSON data. Routing conditions are structured comparisons, never scripts. Files are checked before they are opened and written atomically. |
-| **Simulation limits** | Runs have bounded memory and can be cancelled; unstable models stop with an explicit warning instead of exhausting the computer. |
-| **Data at rest** | Preferences, run history and the recovered session live in your user profile (`%APPDATA%\com.miguelserrac.flowaxis`). |
+| **MCP tools** | Typed and validated: there is **no arbitrary code execution**, no shell and no access to other files. `save_project` writes only to the path that the project already has, never to one sent by the client. Batches of edits are atomic, the locked Base scenario is never modified (edits go to a variant) and every change can be undone. |
+| **Models** | A `.flowaxis` project is plain JSON data. Routing conditions are structured comparisons, never scripts. Files are checked before they are opened and written atomically. Imported CSV files are read as text and limited in size. |
+| **Simulation limits** | Runs have bounded memory and can be cancelled; unstable or deadlocked models stop with an explicit warning instead of exhausting the computer. |
+| **Data at rest** | Preferences, recent files, your templates, the version history and the copies for recovery live in your user profile (`%APPDATA%\com.miguelserrac.flowaxis`). |
 | **Installer** | Built by GitHub Actions from the tagged source. Each release includes `SHA256SUMS.txt`. The installer is not code-signed yet. |
 
 Out of scope: vulnerabilities that require an attacker who already controls

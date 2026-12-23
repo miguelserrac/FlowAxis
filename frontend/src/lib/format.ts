@@ -144,3 +144,9 @@ export function parseNumber(text: string): number | null {
   const v = Number(s);
   return Number.isFinite(v) ? v : null;
 }
+
+/** Interval that names a common unit once: "4.4 – 6.9 min". */
+export function between(low: string, high: string): string {
+  const unit = /\D*$/.exec(low)![0];
+  return `${unit && high.endsWith(unit) ? low.slice(0, -unit.length) : low} – ${high}`;
+}

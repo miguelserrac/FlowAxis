@@ -217,6 +217,7 @@ export const en: Record<keyof typeof es, string> = {
   "server.units": "Units",
   "server.resource_priority": "Priority when requesting resources",
   "pool.units": "Units",
+  "pool.fixed_cost": "Fixed cost",
   "pool.used_by": "Used by",
   "pool.unused": "No block uses it",
   "sink.exit": "Exit",

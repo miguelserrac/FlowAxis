@@ -4,7 +4,7 @@ import { ChartCard, SERIES } from "../../charts/plot";
 import { useFormat } from "../../lib/format";
 import { useT } from "../../lib/i18n";
 import { useKept } from "../../lib/kept";
-import { capacityOf } from "../../lib/model";
+import { capacityOf, hasLine } from "../../lib/model";
 import { applySizing, runSizing, setView, toast, useApp, useSettings } from "../../lib/store";
 import type { Scenario, Service, SizingResult } from "../../lib/types";
 import { Button, DurationInput, Empty, Field, NumberInput, Segmented, Select, Toggle } from "../../ui/controls";
@@ -26,7 +26,7 @@ export function Shifts({ scenario }: { scenario: Scenario }) {
   const saved = useApp((s) => s.project?.studies.sizing);
   const [form, setForm] = useKept<Form>(`shifts:${scenario.id}`, { node: "", wait: 600, level: 90, block: "2", min: 1, max: null, keep: true });
   const nodes = scenario.nodes.filter((n) => n.type === "server" || n.type === "resource_pool");
-  const node = nodes.find((n) => n.id === form.node) ?? nodes[0];
+  const node = nodes.find((n) => n.id === form.node) ?? nodes.find((n) => hasLine(scenario, n)) ?? nodes[0];
   if (!settings) return null;
   const set = (change: Partial<Form>) => setForm({ ...form, ...change });
   const max = form.max ?? Math.max(10, 3 * Math.round((node && capacityOf(scenario, node)) ?? 1));

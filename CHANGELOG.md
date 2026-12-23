@@ -5,7 +5,7 @@ All notable changes to FlowAxis are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.2.0] - Unreleased
+## [0.2.0] - 2026-12-23
 
 > **Numeric results change with respect to 0.1.0.** Random values now belong to each entity instead of to each station, so the same seed gives different figures (with the same statistical meaning). Results stored by 0.1.0 are shown as out of date until they are run again.
 
@@ -40,6 +40,7 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Project files use `schema_version: 2`. Files of 0.1.0 open as always, and a `.v1.bak` copy of the original is kept the first time they are saved.
 - Warnings and errors say what happens, in which block, and how to fix it.
 - Long diagrams open at a size that can be read.
+- The engine does more work for each event. Measured on the four original templates with the same number of cores, it goes between 8% slower and 2% faster than 0.1.0 with one thread, and between 3% and 13% slower with four; each replication takes 18 to 37 KiB more.
 - Templates live in the start screen and always create a new untitled project.
 
 ### Fixed

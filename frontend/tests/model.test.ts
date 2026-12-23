@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { clockText } from "../src/lib/format";
-import { attributesOf, categoriesOf, connect, createNode, duplicate, NODE_GROUPS, NODE_TYPES, pruneGraph, removeItems, usersOfPool } from "../src/lib/model";
+import { attributesOf, categoriesOf, connect, createNode, duplicate, hasLine, NODE_GROUPS, NODE_TYPES, pruneGraph, removeItems, usersOfPool } from "../src/lib/model";
 import type { Calendar, Graph, Node, NodeOf, NodeType } from "../src/lib/types";
 
 const empty: Graph = { nodes: [], edges: [], schedules: [], notes: [] };
@@ -9,6 +9,15 @@ const get = <T extends NodeType>(g: Graph, type: T, i = 0) => g.nodes.filter((n)
 const patch = (g: Graph, id: string, config: object): Graph => ({ ...g, nodes: g.nodes.map((n) => (n.id === id ? ({ ...n, config: { ...n.config, ...config } } as Node) : n)) });
 
 describe("blocks", () => {
+  it("knows where somebody can be waiting", () => {
+    const g = withNodes("queue", "router", "server", "delay", "server", "resource_pool");
+    const [q, r, near, delay, far, pool] = g.nodes.map((n) => n.id);
+    const all = [[q, r], [r, near], [near, delay], [delay, far]].reduce((h, [a, b]) => connect(h, a, b), g);
+    const line = (h: Graph, id: string) => hasLine(h, h.nodes.find((n) => n.id === id)!);
+    expect([line(all, near), line(all, far), line(all, pool)]).toEqual([true, false, false]);
+    expect(line(patch(all, near, { resources: [{ pool_id: pool, units: 1 }] }), pool)).toBe(true);
+  });
+
   it("offers every type once in the palette", () => {
     const all = NODE_GROUPS.flatMap((g) => [...g.types]);
     expect(new Set(all).size).toBe(all.length);

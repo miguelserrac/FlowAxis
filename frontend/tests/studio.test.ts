@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { errorText } from "../src/lib/errors";
-import { clockText, dayAndHour, instantOf } from "../src/lib/format";
+import { between, clockText, dayAndHour, instantOf } from "../src/lib/format";
 import { DICTIONARIES, translate } from "../src/lib/i18n";
 import { createNode, duplicate, removeItems } from "../src/lib/model";
 import type { Calendar, Graph, KpiName, Note } from "../src/lib/types";
@@ -103,6 +103,12 @@ describe("instants", () => {
 });
 
 describe("texts", () => {
+  it("names the unit of an interval once", () => {
+    expect(between("4,4 min", "6,9 min")).toBe("4,4 – 6,9 min");
+    expect(between("€41.06/h", "€41.69/h")).toBe("€41.06 – €41.69/h");
+    expect(between("0.5", "0.6")).toBe("0.5 – 0.6");
+  });
+
   it("explains every indicator in both languages", () => {
     const kpis = Object.keys(DICTIONARIES.en).filter((k) => k.startsWith("kpi.") && !["kpi.lead", "kpi.wait", "kpi.throughput"].includes(k));
     for (const k of kpis) for (const lang of ["es", "en"] as const) expect(kpiHelp(k.slice(4) as KpiName, (key, p) => translate(lang, key, p))).not.toMatch(/^help\.|\{/);

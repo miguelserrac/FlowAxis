@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { BandChart, HistogramChart } from "../charts/charts";
 import { ChartCard, SERIES } from "../charts/plot";
-import { useFormat, type Formatter } from "../lib/format";
+import { between, useFormat, type Formatter } from "../lib/format";
 import { useT } from "../lib/i18n";
 import { runMonteCarlo, select, selectScenario, setView, useApp, useScenario, useSettings } from "../lib/store";
 import type { Band, Bottleneck, Estimate, KpiName, MonteCarloResult, RunWarning, Scenario } from "../lib/types";
@@ -268,7 +268,7 @@ function KpiCard({ name, value }: { name: KpiName; value?: Estimate }) {
         <Explain text={kpiHelp(name, t)}>{t(`kpi.${name}`)}</Explain>
       </span>
       <b>{kpiText(name, value?.mean, f)}</b>
-      <small>{value && value.n > 1 ? `${t("mc.ci")} ${kpiText(name, value.ci_low, f)} – ${kpiText(name, value.ci_high, f)}` : t(value ? "mc.no_ci" : "mc.not_applicable")}</small>
+      <small>{value && value.n > 1 ? `${t("mc.ci")} ${between(kpiText(name, value.ci_low, f), kpiText(name, value.ci_high, f))}` : t(value ? "mc.no_ci" : "mc.not_applicable")}</small>
     </div>
   );
 }

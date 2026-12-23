@@ -382,3 +382,17 @@ export function convertDistribution(d: Distribution, type: DistributionType): Di
       };
   }
 }
+
+/** Whether somebody can be waiting for a station or a resource. */
+export function hasLine(g: Graph, node: Node): boolean {
+  if (node.type === "resource_pool") return usersOfPool(g, node.id).length > 0;
+  const before = (id: string) => g.edges.filter((e) => e.to === id).flatMap((e) => g.nodes.filter((n) => n.id === e.from));
+  const seen = new Set<string>();
+  const todo = before(node.id);
+  for (let n = todo.pop(); n; n = todo.pop()) {
+    if (n.type === "queue" || n.type === "source") return true;
+    if ((n.type === "router" || n.type === "assign" || n.type === "release") && !seen.has(n.id)) todo.push(...before(n.id));
+    seen.add(n.id);
+  }
+  return false;
+}
