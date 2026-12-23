@@ -13,7 +13,7 @@ use crate::stats::Sketch;
 use ordered_float::OrderedFloat;
 use slab::Slab;
 use smallvec::SmallVec;
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeSet, BinaryHeap, VecDeque};
 use std::sync::Arc;
 
@@ -52,11 +52,37 @@ enum Ev {
 
 /// Entry of the future event list. `(time, seq)` is a strict total order, which
 /// makes every run reproducible bit by bit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy)]
 struct ScheduledEvent {
-    time: Time,
+    time: f64,
     seq: u64,
     ev: Ev,
+}
+
+impl ScheduledEvent {
+    /// Instants are never negative, so that their bits keep their order.
+    #[inline]
+    fn key(&self) -> u128 {
+        u128::from(self.time.to_bits()) << 64 | u128::from(self.seq)
+    }
+}
+impl PartialEq for ScheduledEvent {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+impl Eq for ScheduledEvent {}
+impl PartialOrd for ScheduledEvent {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for ScheduledEvent {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.key().cmp(&other.key())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -81,7 +107,7 @@ struct Entity {
     /// Previous physical node, only used to trace movements.
     last_node: u32,
     /// Visits to the nodes that belong to a cycle.
-    visits: SmallVec<[(u32, u32); 1]>,
+    visits: SmallVec<[(u32, u32); 4]>,
     attrs: SmallVec<[(u16, AttrVal); 2]>,
     /// Order of its arrival at the current queue.
     entered: u64,
@@ -465,11 +491,11 @@ impl Engine {
         for i in 0..m.nodes.len() as u32 {
             let node = &m.nodes[i as usize];
             match &node.kind {
-                CKind::Source(CSource { arrival: CArrival::Agenda { .. }, .. }) => self.plan(i),
-                CKind::Source(_) => self.schedule_arrival(i),
+                CKind::Source(CSource { arrival: CArrival::Agenda { .. }, .. }) => self.plan(&m, i),
+                CKind::Source(_) => self.schedule_arrival(&m, i),
                 CKind::Server(s) => {
-                    self.apply_capacity(i, node.capacity.at(&m.clock, 0.0));
-                    self.schedule_shift(i);
+                    self.apply_capacity(&m, i, node.capacity.at(&m.clock, 0.0));
+                    self.schedule_shift(&m, i);
                     if let Some((mtbf, _)) = &s.failures {
                         for ch in 0..self.nodes[i as usize].channels.len() as u32 {
                             let t = mtbf.sample(&mut self.nodes[i as usize].channels[ch as usize].chaos);
@@ -478,13 +504,13 @@ impl Engine {
                     }
                 }
                 CKind::Pool | CKind::Queue(CQueue { gated: true, .. }) => {
-                    self.apply_capacity(i, node.capacity.at(&m.clock, 0.0));
-                    self.schedule_shift(i);
+                    self.apply_capacity(&m, i, node.capacity.at(&m.clock, 0.0));
+                    self.schedule_shift(&m, i);
                 }
                 _ => {}
             }
         }
-        self.drain();
+        self.drain(&m);
     }
 
     // ----------------------------------------------------------- public state
@@ -547,17 +573,22 @@ impl Engine {
 
     /// Processes one event if it happens no later than `limit`.
     pub fn step(&mut self, limit: f64) -> bool {
+        let m = self.m.clone();
+        self.next_event(&m, limit)
+    }
+
+    fn next_event(&mut self, m: &CompiledModel, limit: f64) -> bool {
         match self.fel.peek() {
-            Some(Reverse(e)) if e.time.0 <= limit => {}
+            Some(Reverse(e)) if e.time <= limit => {}
             _ => return false,
         }
         let Some(Reverse(e)) = self.fel.pop() else { return false };
         // Zero-length services in a loop would keep the clock still forever.
-        self.stall = if e.time.0 > self.now { 0 } else { self.stall + 1 };
-        self.advance(e.time.0);
+        self.stall = if e.time > self.now { 0 } else { self.stall + 1 };
+        self.advance(e.time);
         self.events += 1;
-        self.handle(e.ev);
-        self.drain();
+        self.handle(m, e.ev);
+        self.drain(m);
         if self.ents.len() > MAX_ALIVE || self.stall > MAX_STALL {
             self.unstable = true;
         }
@@ -597,7 +628,10 @@ impl Engine {
     /// Runs until `t` (inclusive) or until the run has to stop. A deadlocked
     /// run keeps the instant at which it happened.
     pub fn run_until(&mut self, t: f64) {
-        while !self.stopped() && self.step(t) {}
+        // Shared once for the whole run: the counter of owners is slow to touch,
+        // more so with several threads.
+        let m = self.m.clone();
+        while !self.stopped() && self.next_event(&m, t) {}
         if self.suspect && !self.stopped() {
             self.check_waits();
         }
@@ -635,35 +669,34 @@ impl Engine {
 
     fn schedule(&mut self, delay: f64, ev: Ev) {
         self.seq += 1;
-        self.fel.push(Reverse(ScheduledEvent { time: OrderedFloat(self.now + delay), seq: self.seq, ev }));
+        self.fel.push(Reverse(ScheduledEvent { time: self.now + delay.max(0.0), seq: self.seq, ev }));
     }
 
-    fn handle(&mut self, ev: Ev) {
+    fn handle(&mut self, m: &CompiledModel, ev: Ev) {
         match ev {
-            Ev::Arrival { node } => self.on_arrival(node),
+            Ev::Arrival { node } => self.on_arrival(m, node),
             Ev::Done { node, ch, gen } => {
                 let c = &self.nodes[node as usize].channels[ch as usize];
                 if c.gen == gen && c.running {
-                    self.on_done(node, ch);
+                    self.on_done(m, node, ch);
                 }
             }
             Ev::Shift { node } => {
-                let m = self.m.clone();
-                let cap = m.nodes[node as usize].capacity.at(&m.clock, self.now);
-                self.apply_capacity(node, cap);
-                self.schedule_shift(node);
+                        let cap = m.nodes[node as usize].capacity.at(&m.clock, self.now);
+                self.apply_capacity(m, node, cap);
+                self.schedule_shift(m, node);
             }
-            Ev::Fail { node, ch } => self.on_fail(node, ch),
-            Ev::Repair { node, ch } => self.on_repair(node, ch),
+            Ev::Fail { node, ch } => self.on_fail(m, node, ch),
+            Ev::Repair { node, ch } => self.on_repair(m, node, ch),
             Ev::Renege { ent, stamp } => {
                 let valid = self.ents.get(ent as usize).is_some_and(|e| e.stamp == stamp && stamp != 0);
                 if valid {
-                    self.on_renege(ent);
+                    self.on_renege(m, ent);
                 }
             }
             Ev::WarmupEnd => self.reset_statistics(),
-            Ev::Due { node, ent } => self.on_due(node, ent),
-            Ev::Plan { node } => self.plan(node),
+            Ev::Due { node, ent } => self.on_due(m, node, ent),
+            Ev::Plan { node } => self.plan(m, node),
         }
     }
 
@@ -710,12 +743,12 @@ impl Engine {
         }
     }
 
-    fn drain(&mut self) {
+    fn drain(&mut self, m: &CompiledModel) {
         while let Some(w) = self.work.pop_front() {
             match w {
-                Work::ReleaseQueue(q) => self.release_queue(q),
-                Work::Room(n) => self.fill_room(n),
-                Work::Grant => self.grant_resources(),
+                Work::ReleaseQueue(q) => self.release_queue(m, q),
+                Work::Room(n) => self.fill_room(m, n),
+                Work::Grant => self.grant_resources(m),
             }
         }
     }
@@ -733,8 +766,7 @@ impl Engine {
 
     // ---------------------------------------------------------------- arrivals
 
-    fn schedule_arrival(&mut self, node: u32) {
-        let m = self.m.clone();
+    fn schedule_arrival(&mut self, m: &CompiledModel, node: u32) {
         let CKind::Source(s) = &m.nodes[node as usize].kind else { return };
         let rt = &mut self.nodes[node as usize];
         if rt.tally >= s.limit {
@@ -789,8 +821,7 @@ impl Engine {
     }
 
     /// Prepares the appointments that may arrive from now on, hour by hour.
-    fn plan(&mut self, node: u32) {
-        let m = self.m.clone();
+    fn plan(&mut self, m: &CompiledModel, node: u32) {
         let CKind::Source(CSource { arrival: CArrival::Agenda { counts, mean, sd, no_show, lead }, .. }) = &m.nodes[node as usize].kind else {
             return;
         };
@@ -816,8 +847,7 @@ impl Engine {
         }
     }
 
-    fn on_arrival(&mut self, node: u32) {
-        let m = self.m.clone();
+    fn on_arrival(&mut self, m: &CompiledModel, node: u32) {
         let CKind::Source(s) = &m.nodes[node as usize].kind else { return };
         for _ in 0..s.batch {
             if self.nodes[node as usize].tally >= s.limit {
@@ -864,28 +894,28 @@ impl Engine {
             }) as u32;
             self.totals.arrivals += 1;
             self.acc[node as usize].arrivals += 1;
-            self.forward(ent, node);
-            self.drain();
+            self.forward(m, ent, node);
+            self.drain(m);
         }
-        self.schedule_arrival(node);
+        self.schedule_arrival(m, node);
     }
 
     /// Sends an entity to the next node or, without room there, keeps it
     /// waiting in this one.
-    fn forward(&mut self, ent: u32, node: u32) {
-        let t = self.route(ent, node);
+    fn forward(&mut self, m: &CompiledModel, ent: u32, node: u32) {
+        let t = self.route(m, ent, node);
         if t == NONE {
-            self.abandon(ent, node);
+            self.abandon(m, ent, node);
         } else if self.accepts(ent, node, t) {
-            self.deliver(ent, t);
+            self.deliver(m, ent, t);
         } else if let Some(s) = self.turned_away(node, t) {
             self.turn_away(s);
-            self.abandon(ent, s);
+            self.abandon(m, ent, s);
         } else {
             self.add(node, C::Waiting, 1);
             self.add(node, C::Wip, 1);
             self.waiting_total += 1;
-            self.block(ent, node, NONE, t);
+            self.block(m, ent, node, NONE, t);
         }
     }
 
@@ -913,11 +943,11 @@ impl Engine {
     }
 
     /// Registers an entity that waits for room in `t` where it is.
-    fn block(&mut self, ent: u32, node: u32, ch: u32, t: u32) {
+    fn block(&mut self, m: &CompiledModel, ent: u32, node: u32, ch: u32, t: u32) {
         self.ents[ent as usize].mark = self.now;
         self.add(t, C::BlockedOnMe, 1);
         self.nodes[t as usize].waiters.push_back(Waiter { node, ch, ent, flexible: self.flexible });
-        self.release_early(ent, t);
+        self.release_early(m, ent, t);
         self.suspect |= ch != NONE || self.holds(ent);
     }
 
@@ -928,8 +958,7 @@ impl Engine {
     /// Random and rule-based decisions are taken once and remembered while the
     /// entity is blocked; decisions that depend on the state of the network are
     /// evaluated again on every attempt.
-    fn route(&mut self, ent: u32, from: u32) -> u32 {
-        let m = self.m.clone();
+    fn route(&mut self, m: &CompiledModel, ent: u32, from: u32) -> u32 {
         let mut pos = self.ents[ent as usize].route_pos;
         let mut fixed = true;
         if pos == NONE {
@@ -942,7 +971,7 @@ impl Engine {
                     fixed = false;
                     for e in out {
                         let first = self.cross(*e);
-                        let t = self.route_through(ent, first, false);
+                        let t = self.route_through(m, ent, first, false);
                         if t != NONE && self.accepts(ent, from, t) {
                             return t;
                         }
@@ -955,11 +984,10 @@ impl Engine {
                 }
             };
         }
-        self.route_through(ent, pos, fixed)
+        self.route_through(m, ent, pos, fixed)
     }
 
-    fn route_through(&mut self, ent: u32, mut pos: u32, mut fixed: bool) -> u32 {
-        let m = self.m.clone();
+    fn route_through(&mut self, m: &CompiledModel, ent: u32, mut pos: u32, mut fixed: bool) -> u32 {
         self.probe = (ent, SmallVec::new());
         // Bounded: validation rejects loops made only of routers.
         loop {
@@ -1181,61 +1209,60 @@ impl Engine {
         self.acc[t as usize].arrivals += 1;
     }
 
-    fn deliver(&mut self, ent: u32, t: u32) {
-        let m = self.m.clone();
+    fn deliver(&mut self, m: &CompiledModel, ent: u32, t: u32) {
         self.arrive(ent, t);
         match &m.nodes[t as usize].kind {
             CKind::Queue(q) => {
                 if self.has_room(t) {
-                    self.enqueue(ent, t, q);
+                    self.enqueue(m, ent, t, q);
                 } else {
                     self.turn_away(t);
-                    self.divert(ent, t, q.divert);
+                    self.divert(m, ent, t, q.divert);
                 }
             }
-            CKind::Server(_) => self.occupy(ent, t),
-            CKind::Sink { sla, completes } => self.complete(ent, t, *sla, *completes),
-            CKind::Delay { .. } => self.start_delay(ent, t),
-            CKind::Seize => self.ask(ent, t),
+            CKind::Server(_) => self.occupy(m, ent, t),
+            CKind::Sink { sla, completes } => self.complete(m, ent, t, *sla, *completes),
+            CKind::Delay { .. } => self.start_delay(m, ent, t),
+            CKind::Seize => self.ask(m, ent, t),
             CKind::Release(pools) => {
-                self.release(ent, pools);
+                self.release(m, ent, pools);
                 self.acc[t as usize].served += 1;
-                self.forward(ent, t);
+                self.forward(m, ent, t);
             }
             CKind::Assign(ops) => {
                 self.assign(ent, t, ops);
                 self.acc[t as usize].served += 1;
-                self.forward(ent, t);
+                self.forward(m, ent, t);
             }
-            CKind::Batch(b) => self.join_batch(ent, t, b),
-            CKind::Separate { copies: 0 } => self.split(ent, t),
-            CKind::Separate { copies } => self.duplicate(ent, t, *copies),
-            CKind::Assembly(a) => self.join_assembly(ent, t, a),
+            CKind::Batch(b) => self.join_batch(m, ent, t, b),
+            CKind::Separate { copies: 0 } => self.split(m, ent, t),
+            CKind::Separate { copies } => self.duplicate(m, ent, t, *copies),
+            CKind::Assembly(a) => self.join_assembly(m, ent, t, a),
             CKind::Source(_) | CKind::Router { .. } | CKind::Pool => {}
         }
     }
 
     /// Sends a rejected entity to its alternative, if that one has room.
-    fn divert(&mut self, ent: u32, from: u32, to: u32) {
+    fn divert(&mut self, m: &CompiledModel, ent: u32, from: u32, to: u32) {
         if to != NONE {
             self.ents[ent as usize].route_pos = to;
-            let t = self.route(ent, from);
+            let t = self.route(m, ent, from);
             if t != NONE && t != from && (self.has_room(t) || matches!(self.m.nodes[t as usize].kind, CKind::Seize)) {
-                self.deliver(ent, t);
+                self.deliver(m, ent, t);
                 return;
             }
         }
-        self.abandon(ent, from);
+        self.abandon(m, ent, from);
     }
 
-    fn abandon(&mut self, ent: u32, node: u32) {
-        let n = self.take_out(ent).len() as u64;
+    fn abandon(&mut self, m: &CompiledModel, ent: u32, node: u32) {
+        let n = self.take_out(m, ent).len() as u64;
         self.totals.abandoned += n;
         self.acc[node as usize].lost += n;
     }
 
-    fn complete(&mut self, ent: u32, t: u32, sla: f64, completes: bool) {
-        for e in self.take_out(ent) {
+    fn complete(&mut self, m: &CompiledModel, ent: u32, t: u32, sla: f64, completes: bool) {
+        for e in self.take_out(m, ent) {
             self.finish(&e, t, sla, completes);
         }
     }
@@ -1274,8 +1301,7 @@ impl Engine {
 
     // ------------------------------------------------------------------ queues
 
-    fn enqueue(&mut self, ent: u32, t: u32, q: &CQueue) {
-        let m = self.m.clone();
+    fn enqueue(&mut self, m: &CompiledModel, ent: u32, t: u32, q: &CQueue) {
         self.seq += 1;
         let order = self.seq;
         let key = match q.discipline {
@@ -1306,7 +1332,7 @@ impl Engine {
         self.add(t, C::Wip, 1);
         self.waiting_total += 1;
         self.suspect |= self.holds(ent);
-        self.release_queue(t);
+        self.release_queue(m, t);
         if q.to_seize {
             self.work.push_back(Work::Grant);
         }
@@ -1345,17 +1371,17 @@ impl Engine {
     }
 
     /// Releases entities from the head of a queue while they can move on.
-    fn release_queue(&mut self, q: u32) {
-        while self.release_one(q) {}
+    fn release_queue(&mut self, m: &CompiledModel, q: u32) {
+        while self.release_one(m, q) {}
     }
 
-    fn release_one(&mut self, q: u32) -> bool {
+    fn release_one(&mut self, m: &CompiledModel, q: u32) -> bool {
         let rt = &self.nodes[q as usize];
         let Some(&(_, ent)) = rt.queue.first() else { return false };
         if rt.target_open == 0 && matches!(self.m.nodes[q as usize].kind, CKind::Queue(CQueue { gated: true, .. })) {
             return false;
         }
-        let t = self.route(ent, q);
+        let t = self.route(m, ent, q);
         // Resources are granted by priority among all the blocks that want them.
         if t == NONE || t == q || matches!(self.m.nodes[t as usize].kind, CKind::Seize) || !self.accepts(ent, q, t) {
             return false;
@@ -1365,15 +1391,15 @@ impl Engine {
             return false;
         }
         self.leave_queue(ent, q);
-        self.deliver(ent, t);
+        self.deliver(m, ent, t);
         true
     }
 
-    fn on_renege(&mut self, ent: u32) {
+    fn on_renege(&mut self, m: &CompiledModel, ent: u32) {
         let q = self.ents[ent as usize].last_node;
         if let CKind::Batch(_) = &self.m.nodes[q as usize].kind {
             let group = self.ents[ent as usize].queue_key.0;
-            return self.close_batch(q, group);
+            return self.close_batch(m, q, group);
         }
         let CKind::Queue(c) = &self.m.nodes[q as usize].kind else { return };
         let to = c.renege_to;
@@ -1384,42 +1410,41 @@ impl Engine {
         self.work.push_back(Work::ReleaseQueue(q));
         self.acc[q as usize].reneged += 1;
         self.ents[ent as usize].route_pos = NONE;
-        self.divert(ent, q, to);
+        self.divert(m, ent, q, to);
     }
 
     /// Room appeared in a node: admit blocked holders first, then the queues
     /// that feed it, choosing the most urgent head among them.
-    fn fill_room(&mut self, node: u32) {
-        let m = self.m.clone();
+    fn fill_room(&mut self, m: &CompiledModel, node: u32) {
         let urgent = matches!(&m.nodes[node as usize].kind, CKind::Server(c) if c.urgent_first);
         if urgent {
-            self.fill_urgent(node);
+            self.fill_urgent(m, node);
         }
-        while self.has_room(node) {
+        while !self.nodes[node as usize].waiters.is_empty() && self.has_room(node) {
             let Some(w) = self.nodes[node as usize].waiters.pop_front() else { break };
             // A decision that depends on the state is taken again.
-            let now = if w.flexible { self.route(w.ent, w.node) } else { node };
-            self.admit(w, node, if now != NONE && self.has_room(now) { now } else { node });
+            let now = if w.flexible { self.route(m, w.ent, w.node) } else { node };
+            self.admit(m, w, node, if now != NONE && self.has_room(now) { now } else { node });
         }
         // Holders blocked by an alternative of this node can come here instead.
         for s in m.siblings(node) {
             let mut i = 0;
-            while self.has_room(node) && i < self.nodes[*s as usize].waiters.len() {
+            while i < self.nodes[*s as usize].waiters.len() && self.has_room(node) {
                 let w = self.nodes[*s as usize].waiters[i];
-                if w.flexible && self.route(w.ent, w.node) == node {
+                if w.flexible && self.route(m, w.ent, w.node) == node {
                     self.nodes[*s as usize].waiters.remove(i);
-                    self.admit(w, *s, node);
+                    self.admit(m, w, *s, node);
                 } else {
                     i += 1;
                 }
             }
         }
         if !urgent && !m.feeders(node).is_empty() && !matches!(m.nodes[node as usize].kind, CKind::Seize) {
-            self.fill_from_queues(node);
+            self.fill_from_queues(m, node);
         }
         // Blocks that only pass entities on have room when the next one does.
         for p in m.through(node) {
-            self.fill_room(*p);
+            self.fill_room(m, *p);
         }
     }
 
@@ -1438,11 +1463,11 @@ impl Engine {
             .map(|b| (i64::from(b.0 .0), b.2))
     }
 
-    fn fill_from_queues(&mut self, node: u32) {
+    fn fill_from_queues(&mut self, m: &CompiledModel, node: u32) {
         let mut skip: SmallVec<[u32; 4]> = SmallVec::new();
         while self.has_room(node) {
             let Some((_, q)) = self.best_feeder(node, &skip) else { break };
-            if self.release_one(q) {
+            if self.release_one(m, q) {
                 // The next head may be bound for another free destination.
                 self.work.push_back(Work::ReleaseQueue(q));
             } else {
@@ -1452,7 +1477,7 @@ impl Engine {
     }
 
     /// Moves an entity held outside `asked` into `node`.
-    fn admit(&mut self, w: Waiter, asked: u32, node: u32) {
+    fn admit(&mut self, m: &CompiledModel, w: Waiter, asked: u32, node: u32) {
         self.add(asked, C::BlockedOnMe, -1);
         let now = self.now;
         let e = &mut self.ents[w.ent as usize];
@@ -1467,38 +1492,38 @@ impl Engine {
         } else {
             self.vacate(w.node, w.ch);
         }
-        self.deliver(w.ent, node);
+        self.deliver(m, w.ent, node);
     }
 
     // ---------------------------------------------------------------- stations
 
-    fn occupy(&mut self, ent: u32, s: u32) {
+    fn occupy(&mut self, m: &CompiledModel, ent: u32, s: u32) {
         let free = |e: &Self| e.nodes[s as usize].channels.iter().position(Channel::free);
         if let (None, Some(v)) = (free(self), self.victim(ent, s)) {
-            self.interrupt(s, v);
+            self.interrupt(m, s, v);
         }
         let Some(ch) = free(self) else { return };
         self.ents[ent as usize].mark = self.now;
         self.add(s, C::Wip, 1);
         let c = &mut self.nodes[s as usize].channels[ch];
         c.ent = ent;
-        self.seat(s, ch as u32);
+        self.seat(m, s, ch as u32);
     }
 
     /// Prepares the service of the entity that a channel already has.
-    fn seat(&mut self, s: u32, ch: u32) {
+    fn seat(&mut self, m: &CompiledModel, s: u32, ch: u32) {
         if self.m.nodes[s as usize].needs.is_empty() {
-            self.begin(s, ch);
+            self.begin(m, s, ch);
         } else {
             let c = &mut self.nodes[s as usize].channels[ch as usize];
             c.phase = Phase::WaitResource;
             c.resume = Phase::Idle;
-            self.request(s, ch);
+            self.request(m, s, ch);
         }
     }
 
     /// Goes on with a suspended phase, asking for the resources again.
-    fn proceed(&mut self, s: u32, ch: u32, phase: Phase) {
+    fn proceed(&mut self, m: &CompiledModel, s: u32, ch: u32, phase: Phase) {
         let free = self.m.nodes[s as usize].needs.is_empty();
         let c = &mut self.nodes[s as usize].channels[ch as usize];
         if free {
@@ -1507,26 +1532,25 @@ impl Engine {
         } else {
             c.resume = phase;
             c.phase = Phase::WaitResource;
-            self.request(s, ch);
+            self.request(m, s, ch);
         }
     }
 
     /// Counts a request in the pools that it prefers.
-    fn count_request(&mut self, node: u32, delta: i32) {
-        let m = self.m.clone();
+    fn count_request(&mut self, m: &CompiledModel, node: u32, delta: i32) {
         for n in &m.nodes[node as usize].needs {
             self.add(n.options[0], C::Waiting, delta);
             self.acc[n.options[0] as usize].arrivals += u64::from(delta > 0);
         }
     }
 
-    fn request(&mut self, s: u32, ch: u32) {
+    fn request(&mut self, m: &CompiledModel, s: u32, ch: u32) {
         self.seq += 1;
         let c = &self.nodes[s as usize].channels[ch as usize];
         let prio = self.ents[c.ent as usize].priority;
         let ent = c.ent;
         self.requests.insert((Reverse(self.m.nodes[s as usize].need_priority), Reverse(prio), self.seq, s, ch));
-        self.count_request(s, 1);
+        self.count_request(m, s, 1);
         self.suspect |= self.holds(ent);
         self.reclass(s, ch);
         self.work.push_back(Work::Grant);
@@ -1535,9 +1559,8 @@ impl Engine {
     /// Serves pending requests by priority. A request takes all its units at
     /// once (no deadlocks) and reserves the pools it is missing, so that large
     /// requests are not starved by small ones behind them.
-    fn grant_resources(&mut self) {
-        let m = self.m.clone();
-        let mut heads = self.heads();
+    fn grant_resources(&mut self, m: &CompiledModel) {
+        let mut heads = self.heads(m);
         if self.requests.is_empty() && heads.is_empty() {
             return;
         }
@@ -1554,7 +1577,19 @@ impl Engine {
         } {
             let needs = &m.nodes[r.3 as usize].needs;
             let mut units = Units::new();
-            if self.choose(needs, &short, &mut units) {
+            let served = match &needs[..] {
+                // The usual case, without looking for combinations.
+                [CNeed { options, units: n }] if options.len() == 1 => {
+                    let (p, rt) = (options[0], &self.nodes[options[0] as usize]);
+                    let free = rt.tally + n <= rt.target_open && !short.contains(&p);
+                    if free {
+                        units.push((p, *n));
+                    }
+                    free
+                }
+                _ => self.choose(needs, &short, &mut units),
+            };
+            if served {
                 // Units come from the open ones: the counter does not change.
                 for (p, n) in &units {
                     self.nodes[*p as usize].tally += n;
@@ -1578,6 +1613,10 @@ impl Engine {
                     short.extend(kept.filter(|p| !short.contains(p)));
                 }
             }
+            // Every pool is reserved: nobody else can be served.
+            if short.len() == m.pools {
+                break;
+            }
         }
         drop(listed);
         for (r, _) in &granted {
@@ -1587,13 +1626,13 @@ impl Engine {
         for (r, units) in granted {
             let (s, ch) = (r.3, r.4);
             if matches!(m.nodes[s as usize].kind, CKind::Seize) {
-                self.seize(s, ch, units);
+                self.seize(m, s, ch, units);
                 continue;
             }
             let ent = self.nodes[s as usize].channels[ch as usize].ent;
             let waited = self.now - self.ents[ent as usize].mark;
             self.ents[ent as usize].wait_time += waited;
-            self.count_request(s, -1);
+            self.count_request(m, s, -1);
             for (p, n) in &units {
                 self.add(*p, C::Busy, *n as i32);
                 self.waited(*p, waited);
@@ -1602,7 +1641,7 @@ impl Engine {
             let c = &mut self.nodes[s as usize].channels[ch as usize];
             c.holds = units;
             if c.resume == Phase::Idle {
-                self.begin(s, ch);
+                self.begin(m, s, ch);
             } else {
                 c.phase = c.resume;
                 self.resume(s, ch);
@@ -1610,24 +1649,24 @@ impl Engine {
         }
     }
 
-    fn release_resources(&mut self, s: u32, ch: u32) {
+    fn release_resources(&mut self, m: &CompiledModel, s: u32, ch: u32) {
         let units = std::mem::take(&mut self.nodes[s as usize].channels[ch as usize].holds);
-        self.give_back(&units);
+        self.give_back(m, &units);
     }
 
     /// Starts setup or service for the entity seated in a channel.
-    fn begin(&mut self, s: u32, ch: u32) {
-        let m = self.m.clone();
+    fn begin(&mut self, m: &CompiledModel, s: u32, ch: u32) {
         let CKind::Server(cfg) = &m.nodes[s as usize].kind else { return };
         let ent = self.nodes[s as usize].channels[ch as usize].ent;
-        let mut draw = self.draw(ent, s, 0, Draw::Setup);
-        let c = &mut self.nodes[s as usize].channels[ch as usize];
         let cat = u32::from(self.ents[ent as usize].category);
+        let c = &mut self.nodes[s as usize].channels[ch as usize];
         if let Some(d) = &cfg.setup {
             if c.last_category != NONE && c.last_category != cat {
+                let time = d.sample(&mut self.draw(ent, s, 0, Draw::Setup));
+                let c = &mut self.nodes[s as usize].channels[ch as usize];
                 c.phase = Phase::Setup;
                 c.last_category = cat;
-                c.remaining = d.sample(&mut draw);
+                c.remaining = time;
                 self.resume(s, ch);
                 return;
             }
@@ -1638,11 +1677,10 @@ impl Engine {
 
     fn begin_service(&mut self, s: u32, ch: u32, cfg: &CServer) {
         let ent = self.nodes[s as usize].channels[ch as usize].ent;
-        let mut draw = self.draw(ent, s, 0, Draw::Service);
+        let e = &self.ents[ent as usize];
+        let time = if e.presampled.0 == s { e.presampled.1 } else { cfg.service_for(e.category).sample(&mut self.draw(ent, s, 0, Draw::Service)) };
+        self.ents[ent as usize].presampled = (NONE, 0.0);
         let c = &mut self.nodes[s as usize].channels[ch as usize];
-        let e = &mut self.ents[ent as usize];
-        let time = if e.presampled.0 == s { e.presampled.1 } else { cfg.service_for(e.category).sample(&mut draw) };
-        e.presampled = (NONE, 0.0);
         c.phase = Phase::Service;
         c.remaining = time;
         c.service_total = time;
@@ -1674,8 +1712,7 @@ impl Engine {
         self.reclass(s, ch);
     }
 
-    fn on_done(&mut self, s: u32, ch: u32) {
-        let m = self.m.clone();
+    fn on_done(&mut self, m: &CompiledModel, s: u32, ch: u32) {
         let CKind::Server(cfg) = &m.nodes[s as usize].kind else { return };
         let c = &mut self.nodes[s as usize].channels[ch as usize];
         c.running = false;
@@ -1686,26 +1723,26 @@ impl Engine {
         let ent = c.ent;
         self.ents[ent as usize].value_added_time += c.service_total;
         self.acc[s as usize].served += 1;
-        self.release_resources(s, ch);
-        let t = self.route(ent, s);
+        self.release_resources(m, s, ch);
+        let t = self.route(m, ent, s);
         if t == NONE {
             self.vacate(s, ch);
-            self.abandon(ent, s);
+            self.abandon(m, ent, s);
         } else if t == s && !self.has_room(s) {
             // An entity that repeats at the same station keeps its channel.
             self.arrive(ent, s);
             self.ents[ent as usize].mark = self.now;
-            self.seat(s, ch);
+            self.seat(m, s, ch);
         } else if self.accepts(ent, s, t) || self.back_to_itself(s, ch, t) {
             self.vacate(s, ch);
-            self.deliver(ent, t);
+            self.deliver(m, ent, t);
         } else {
             // Blocking after service: the channel keeps the finished entity.
             let c = &mut self.nodes[s as usize].channels[ch as usize];
             c.phase = Phase::Blocked;
             c.waits_for = t;
             self.reclass(s, ch);
-            self.block(ent, s, ch, t);
+            self.block(m, ent, s, ch, t);
         }
     }
 
@@ -1775,8 +1812,7 @@ impl Engine {
 
     // ------------------------------------------------------ shifts and failures
 
-    fn schedule_shift(&mut self, node: u32) {
-        let m = self.m.clone();
+    fn schedule_shift(&mut self, m: &CompiledModel, node: u32) {
         let Capacity::Weekly(v) = &m.nodes[node as usize].capacity else { return };
         let units = |k: usize| m.clock.units(v, m.clock.next_hour(self.now, k));
         let first = units(0);
@@ -1787,15 +1823,14 @@ impl Engine {
         }
     }
 
-    fn apply_capacity(&mut self, node: u32, cap: u32) {
-        let m = self.m.clone();
+    fn apply_capacity(&mut self, m: &CompiledModel, node: u32, cap: u32) {
         self.nodes[node as usize].target_open = cap;
         let CKind::Server(cfg) = &m.nodes[node as usize].kind else {
             self.sync_pool(node);
             if let CKind::Queue(_) = m.nodes[node as usize].kind {
                 self.work.push_back(Work::ReleaseQueue(node));
             }
-            self.offer_units();
+            self.offer_units(m);
             return;
         };
         let n = self.nodes[node as usize].channels.len();
@@ -1812,19 +1847,19 @@ impl Engine {
                         c.on = true;
                         rt.open += 1;
                         self.add(node, C::Open, 1);
-                        self.reopen(node, ch as u32);
+                        self.reopen(m, node, ch as u32);
                     }
                 }
             }
         } else {
             for ch in (0..n).rev() {
                 if self.nodes[node as usize].channels[ch].ent == NONE {
-                    self.close_if_needed(node, ch as u32);
+                    self.close_if_needed(m, node, ch as u32);
                 }
             }
             if cfg.preempt {
                 for ch in (0..n).rev() {
-                    self.close_if_needed(node, ch as u32);
+                    self.close_if_needed(m, node, ch as u32);
                 }
             }
         }
@@ -1840,7 +1875,7 @@ impl Engine {
         }
     }
 
-    fn close_if_needed(&mut self, s: u32, ch: u32) {
+    fn close_if_needed(&mut self, m: &CompiledModel, s: u32, ch: u32) {
         let rt = &mut self.nodes[s as usize];
         let c = &mut rt.channels[ch as usize];
         if !c.on || rt.open <= rt.target_open {
@@ -1851,11 +1886,11 @@ impl Engine {
         self.add(s, C::Open, -1);
         let c = &mut self.nodes[s as usize].channels[ch as usize];
         if c.phase == Phase::WaitResource {
-            self.cancel_request(s, ch);
+            self.cancel_request(m, s, ch);
         } else if !c.holds.is_empty() {
             c.resume = c.phase;
             self.pause(s, ch);
-            self.release_resources(s, ch);
+            self.release_resources(m, s, ch);
         }
         self.pause(s, ch);
         let ent = self.nodes[s as usize].channels[ch as usize].ent;
@@ -1864,11 +1899,11 @@ impl Engine {
         }
     }
 
-    fn cancel_request(&mut self, s: u32, ch: u32) {
+    fn cancel_request(&mut self, m: &CompiledModel, s: u32, ch: u32) {
         let found = self.requests.iter().find(|r| r.3 == s && r.4 == ch).copied();
         if let Some(r) = found {
             self.requests.remove(&r);
-            self.count_request(s, -1);
+            self.count_request(m, s, -1);
             let ent = self.nodes[s as usize].channels[ch as usize].ent;
             let now = self.now;
             let e = &mut self.ents[ent as usize];
@@ -1879,7 +1914,7 @@ impl Engine {
     }
 
     /// Continues what a channel was doing before its shift ended.
-    fn reopen(&mut self, s: u32, ch: u32) {
+    fn reopen(&mut self, m: &CompiledModel, s: u32, ch: u32) {
         let c = &mut self.nodes[s as usize].channels[ch as usize];
         if c.ent == NONE {
             self.settle_idle(s, ch);
@@ -1895,15 +1930,14 @@ impl Engine {
         e.wait_time += now - e.mark;
         e.mark = now;
         if c.phase == Phase::WaitResource {
-            self.request(s, ch);
+            self.request(m, s, ch);
         } else {
             let phase = c.phase;
-            self.proceed(s, ch, phase);
+            self.proceed(m, s, ch, phase);
         }
     }
 
-    fn on_fail(&mut self, s: u32, ch: u32) {
-        let m = self.m.clone();
+    fn on_fail(&mut self, m: &CompiledModel, s: u32, ch: u32) {
         let CKind::Server(CServer { failures: Some((mtbf, mttr)), .. }) = &m.nodes[s as usize].kind else { return };
         let c = &mut self.nodes[s as usize].channels[ch as usize];
         if !c.on {
@@ -1918,8 +1952,7 @@ impl Engine {
         self.schedule(t, Ev::Repair { node: s, ch });
     }
 
-    fn on_repair(&mut self, s: u32, ch: u32) {
-        let m = self.m.clone();
+    fn on_repair(&mut self, m: &CompiledModel, s: u32, ch: u32) {
         let CKind::Server(CServer { failures: Some((mtbf, _)), .. }) = &m.nodes[s as usize].kind else { return };
         let c = &mut self.nodes[s as usize].channels[ch as usize];
         c.down = false;

@@ -42,8 +42,7 @@ impl Engine {
 
     // ------------------------------------------------------------------ delays
 
-    pub(super) fn start_delay(&mut self, ent: u32, node: u32) {
-        let m = self.m.clone();
+    pub(super) fn start_delay(&mut self, m: &CompiledModel, ent: u32, node: u32) {
         let CKind::Delay { duration, overrides } = &m.nodes[node as usize].kind else { return };
         let time = by_category(duration, overrides, self.ents[ent as usize].category).sample(&mut self.draw(ent, node, 0, Draw::Service));
         let order = self.next_seq();
@@ -56,13 +55,13 @@ impl Engine {
         self.schedule(time, Ev::Due { node, ent });
     }
 
-    pub(super) fn on_due(&mut self, node: u32, ent: u32) {
+    pub(super) fn on_due(&mut self, m: &CompiledModel, node: u32, ent: u32) {
         let key = self.ents[ent as usize].queue_key;
         self.nodes[node as usize].queue.remove(&(key, ent));
         self.add(node, C::Busy, -1);
         self.add(node, C::Wip, -1);
         self.acc[node as usize].served += 1;
-        self.forward(ent, node);
+        self.forward(m, ent, node);
     }
 
     // ------------------------------------------------- resources kept by entities
@@ -90,20 +89,19 @@ impl Engine {
     }
 
     /// An entity that does not come from a queue asks for its resources.
-    pub(super) fn ask(&mut self, ent: u32, node: u32) {
+    pub(super) fn ask(&mut self, m: &CompiledModel, ent: u32, node: u32) {
         let order = self.next_seq();
         let prio = self.ents[ent as usize].priority;
         self.add(node, C::Wip, 1);
         self.wait_in(node, ent, (OrderedFloat(-f64::from(prio)), order));
-        self.count_request(node, 1);
+        self.count_request(m, node, 1);
         self.work.push_back(Work::Grant);
     }
 
     /// Requests of the first entity in each `seize` and at the head of the
     /// queues before it. All that wait in one block ask for the same, so if the
     /// first cannot be served neither can the rest.
-    pub(super) fn heads(&mut self) -> SmallVec<[Request; 4]> {
-        let m = self.m.clone();
+    pub(super) fn heads(&mut self, m: &CompiledModel) -> SmallVec<[Request; 4]> {
         let mut out = SmallVec::new();
         for s in &m.seizers {
             if let Some(((prio, order), ent)) = self.nodes[*s as usize].queue.first() {
@@ -116,7 +114,7 @@ impl Engine {
                     continue;
                 }
                 let Some(&(_, ent)) = self.nodes[*q as usize].queue.first() else { continue };
-                if self.route(ent, *q) == *s {
+                if self.route(m, ent, *q) == *s {
                     let e = &self.ents[ent as usize];
                     out.push((Reverse(m.nodes[*s as usize].need_priority), Reverse(e.priority), e.entered, *s, ent));
                 }
@@ -126,12 +124,12 @@ impl Engine {
     }
 
     /// Hands the units over to an entity, which goes on with them.
-    pub(super) fn seize(&mut self, node: u32, ent: u32, units: Units) {
+    pub(super) fn seize(&mut self, m: &CompiledModel, node: u32, ent: u32, units: Units) {
         let from = self.ents[ent as usize].last_node;
         if from == node {
             self.wake(node, ent);
             self.add(node, C::Wip, -1);
-            self.count_request(node, -1);
+            self.count_request(m, node, -1);
         } else {
             // Straight from the queue before the block.
             self.leave_queue(ent, from);
@@ -146,7 +144,7 @@ impl Engine {
         }
         self.acc[node as usize].served += 1;
         self.extra(ent).held.extend(units);
-        self.forward(ent, node);
+        self.forward(m, ent, node);
     }
 
     pub(super) fn holds(&self, ent: u32) -> bool {
@@ -154,21 +152,20 @@ impl Engine {
     }
 
     /// Gives units back to their pools.
-    pub(super) fn give_back(&mut self, units: &[(u32, u32)]) {
+    pub(super) fn give_back(&mut self, m: &CompiledModel, units: &[(u32, u32)]) {
         for (p, n) in units {
             self.nodes[*p as usize].tally -= n;
             self.add(*p, C::Busy, -(*n as i32));
             self.sync_pool(*p);
         }
         if !units.is_empty() {
-            self.offer_units();
+            self.offer_units(m);
         }
     }
 
     /// Units appeared in a pool: serve the pending requests.
-    pub(super) fn offer_units(&mut self) {
+    pub(super) fn offer_units(&mut self, m: &CompiledModel) {
         self.work.push_back(Work::Grant);
-        let m = self.m.clone();
         // What waits for another branch of a router may prefer this one now.
         for s in m.seizers.iter().filter(|s| !m.siblings(**s).is_empty()) {
             self.work.push_back(Work::Room(*s));
@@ -176,20 +173,19 @@ impl Engine {
     }
 
     /// Returns what an entity holds of the given pools, or everything.
-    pub(super) fn release(&mut self, ent: u32, pools: &[u32]) {
+    pub(super) fn release(&mut self, m: &CompiledModel, ent: u32, pools: &[u32]) {
         let Some(x) = &mut self.ents[ent as usize].extra else { return };
         let gone: Units = x.held.iter().copied().filter(|h| pools.is_empty() || pools.contains(&h.0)).collect();
         x.held.retain(|h| !pools.is_empty() && !pools.contains(&h.0));
-        self.give_back(&gone);
+        self.give_back(m, &gone);
     }
 
     /// What will be given back in the next step does not have to wait until
     /// there is room after it.
-    pub(super) fn release_early(&mut self, ent: u32, mut next: u32) {
-        let m = self.m.clone();
+    pub(super) fn release_early(&mut self, m: &CompiledModel, ent: u32, mut next: u32) {
         while self.holds(ent) && m.passes_through(next) {
             if let CKind::Release(pools) = &m.nodes[next as usize].kind {
-                self.release(ent, pools);
+                self.release(m, ent, pools);
             }
             let [only] = m.out(next) else { return };
             next = m.edges[*only as usize].to;
@@ -239,14 +235,14 @@ impl Engine {
 
     // ------------------------------------------------------------------ groups
 
-    pub(super) fn join_batch(&mut self, ent: u32, node: u32, b: &CBatch) {
+    pub(super) fn join_batch(&mut self, m: &CompiledModel, ent: u32, node: u32, b: &CBatch) {
         let order = self.next_seq();
         let group = OrderedFloat(if b.by_category { f64::from(self.ents[ent as usize].category) } else { 0.0 });
         self.add(node, C::Wip, 1);
         self.wait_in(node, ent, (group, order));
         let size = self.nodes[node as usize].queue.range(((group, 0), 0)..=((group, u64::MAX), u32::MAX)).take(b.size as usize).count();
         if size == b.size as usize {
-            self.close_batch(node, group);
+            self.close_batch(m, node, group);
         } else if size == 1 && b.max_wait.is_finite() {
             let stamp = (order as u32).max(1);
             self.ents[ent as usize].stamp = stamp;
@@ -255,8 +251,7 @@ impl Engine {
     }
 
     /// Everything gathered so far leaves as one.
-    pub(super) fn close_batch(&mut self, node: u32, group: Time) {
-        let m = self.m.clone();
+    pub(super) fn close_batch(&mut self, m: &CompiledModel, node: u32, group: Time) {
         let CKind::Batch(b) = &m.nodes[node as usize].kind else { return };
         let members: Vec<u32> = self.nodes[node as usize].queue.range(((group, 0), 0)..=((group, u64::MAX), u32::MAX)).map(|q| q.1).collect();
         let Some(&first) = members.first() else { return };
@@ -286,15 +281,15 @@ impl Engine {
         self.carriers += 1;
         let carrier = self.ents.insert(carrier) as u32;
         self.acc[node as usize].served += 1;
-        self.forward(carrier, node);
+        self.forward(m, carrier, node);
     }
 
     /// Undoes a group: its members go on by themselves.
-    pub(super) fn split(&mut self, ent: u32, node: u32) {
+    pub(super) fn split(&mut self, m: &CompiledModel, ent: u32, node: u32) {
         let grouped = self.ents[ent as usize].extra.as_ref().is_some_and(|x| !x.members.is_empty());
         if !grouped {
             self.acc[node as usize].served += 1;
-            self.forward(ent, node);
+            self.forward(m, ent, node);
             return;
         }
         let carrier = self.ents.remove(ent as usize);
@@ -311,15 +306,14 @@ impl Engine {
             member.route_pos = NONE;
             self.visit(e, node);
             self.acc[node as usize].served += 1;
-            self.forward(e, node);
+            self.forward(m, e, node);
         }
     }
 
-    pub(super) fn duplicate(&mut self, ent: u32, node: u32, copies: u32) {
-        let m = self.m.clone();
+    pub(super) fn duplicate(&mut self, m: &CompiledModel, ent: u32, node: u32, copies: u32) {
         let out = m.out(node);
         if out.is_empty() {
-            return self.abandon(ent, node);
+            return self.abandon(m, ent, node);
         }
         let visit = self.visits(ent, node);
         let mut all: SmallVec<[u32; 4]> = SmallVec::new();
@@ -332,7 +326,7 @@ impl Engine {
             self.via = out[k % out.len()];
             self.ents[e as usize].route_pos = m.edges[self.via as usize].to;
             self.acc[node as usize].served += 1;
-            self.forward(e, node);
+            self.forward(m, e, node);
         }
     }
 
@@ -357,8 +351,7 @@ impl Engine {
 
     // -------------------------------------------------------------- assemblies
 
-    pub(super) fn join_assembly(&mut self, ent: u32, node: u32, a: &CAssembly) {
-        let m = self.m.clone();
+    pub(super) fn join_assembly(&mut self, m: &CompiledModel, ent: u32, node: u32, a: &CAssembly) {
         let input = m.edges.get(self.via as usize).filter(|e| e.to == node).map_or(0, |e| e.input);
         let origin = self.ents[ent as usize].origin();
         let order = self.next_seq();
@@ -386,15 +379,15 @@ impl Engine {
             if !held.is_empty() {
                 self.extra(main).held.extend(held);
             }
-            self.totals.merged += self.take_out(*p).len() as u64;
+            self.totals.merged += self.take_out(m, *p).len() as u64;
         }
         self.acc[node as usize].served += 1;
-        self.forward(main, node);
+        self.forward(m, main, node);
     }
 
     /// Removes an entity from the system with everything it holds. A group
     /// comes out as its members.
-    pub(super) fn take_out(&mut self, ent: u32) -> SmallVec<[Entity; 1]> {
+    pub(super) fn take_out(&mut self, m: &CompiledModel, ent: u32) -> SmallVec<[Entity; 1]> {
         let mut out = SmallVec::new();
         let mut e = self.ents.remove(ent as usize);
         self.trace_exit(e.id);
@@ -402,14 +395,14 @@ impl Engine {
             out.push(e);
             return out;
         };
-        self.give_back(&x.held);
+        self.give_back(m, &x.held);
         if x.members.is_empty() {
             out.push(e);
             return out;
         }
         self.carriers -= 1;
-        for m in x.members {
-            for mut inner in self.take_out(m) {
+        for one in x.members {
+            for mut inner in self.take_out(m, one) {
                 inner.wait_time += e.wait_time;
                 inner.value_added_time += e.value_added_time;
                 out.push(inner);
@@ -440,14 +433,14 @@ impl Engine {
     }
 
     /// Suspends a service; the entity stays in the station.
-    pub(super) fn interrupt(&mut self, s: u32, ch: u32) {
+    pub(super) fn interrupt(&mut self, m: &CompiledModel, s: u32, ch: u32) {
         let phase = self.nodes[s as usize].channels[ch as usize].phase;
         let phase = if phase == Phase::WaitResource {
-            self.cancel_request(s, ch);
+            self.cancel_request(m, s, ch);
             self.nodes[s as usize].channels[ch as usize].resume
         } else {
             self.pause(s, ch);
-            self.release_resources(s, ch);
+            self.release_resources(m, s, ch);
             phase
         };
         let c = &mut self.nodes[s as usize].channels[ch as usize];
@@ -462,7 +455,7 @@ impl Engine {
     }
 
     /// Continues the most urgent suspended service in a free channel.
-    fn take_up(&mut self, s: u32) {
+    fn take_up(&mut self, m: &CompiledModel, s: u32) {
         let Some(&(_, ent)) = self.nodes[s as usize].queue.first() else { return };
         let Some(ch) = self.nodes[s as usize].channels.iter().position(Channel::free) else { return };
         self.wake(s, ent);
@@ -471,15 +464,15 @@ impl Engine {
         let c = &mut self.nodes[s as usize].channels[ch];
         (c.ent, c.remaining, c.service_total) = (ent, remaining, total);
         if phase == Phase::Idle {
-            return self.seat(s, ch as u32);
+            return self.seat(m, s, ch as u32);
         }
         c.last_category = category;
-        self.proceed(s, ch as u32, phase);
+        self.proceed(m, s, ch as u32, phase);
     }
 
     /// Fills the free channels of a station that attends the urgent first,
     /// wherever they wait.
-    pub(super) fn fill_urgent(&mut self, s: u32) {
+    pub(super) fn fill_urgent(&mut self, m: &CompiledModel, s: u32) {
         let mut skip: SmallVec<[u32; 4]> = SmallVec::new();
         while self.has_room(s) {
             let rt = &self.nodes[s as usize];
@@ -492,13 +485,13 @@ impl Engine {
                 break;
             }
             if paused >= h.max(q) {
-                self.take_up(s);
+                self.take_up(m, s);
             } else if let (true, Some((_, Reverse(i)))) = (h >= q, holder) {
                 if let Some(w) = self.nodes[s as usize].waiters.remove(i) {
-                    self.admit(w, s, s);
+                    self.admit(m, w, s, s);
                 }
             } else if let Some((_, q)) = queued {
-                if self.release_one(q) {
+                if self.release_one(m, q) {
                     self.work.push_back(Work::ReleaseQueue(q));
                 } else {
                     skip.push(q);

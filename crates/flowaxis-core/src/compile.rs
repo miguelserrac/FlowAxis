@@ -230,6 +230,7 @@ pub struct CompiledModel {
     pub peak: Vec<u32>,
     /// Blocks that take resources (`seize`).
     pub seizers: Vec<u32>,
+    pub pools: usize,
     /// Waiting could become circular, so the engine has to watch for it.
     pub deadlock_risk: bool,
 }
@@ -505,6 +506,7 @@ impl CompiledModel {
             through: vec![Vec::new(); n],
             peak,
             seizers: Vec::new(),
+            pools: 0,
             deadlock_risk: false,
         };
 
@@ -527,6 +529,7 @@ impl CompiledModel {
                 }
             }
         }
+        m.pools = m.nodes.iter().filter(|n| matches!(n.kind, CKind::Pool)).count();
         m.seizers = (0..n as u32).filter(|i| matches!(m.nodes[*i as usize].kind, CKind::Seize)).collect();
         for (i, f) in feeders.iter().enumerate() {
             m.feed_nodes.extend(f);
