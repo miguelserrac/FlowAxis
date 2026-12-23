@@ -5,6 +5,8 @@ use crate::model::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+mod services;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Template {
@@ -13,6 +15,10 @@ pub enum Template {
     Supermarket,
     Factory,
     Warehouse,
+    CallCenter,
+    Restaurant,
+    Appointments,
+    AssemblyLine,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
@@ -31,19 +37,30 @@ pub enum Sector {
     Retail,
     Industry,
     Logistics,
+    Services,
 }
 
 impl Template {
     /// Every template except the blank project.
-    pub const ALL: [Template; 4] = [Template::Clinic, Template::Supermarket, Template::Factory, Template::Warehouse];
+    pub const ALL: [Template; 8] = [
+        Template::Clinic,
+        Template::Supermarket,
+        Template::Factory,
+        Template::Warehouse,
+        Template::CallCenter,
+        Template::Restaurant,
+        Template::Appointments,
+        Template::AssemblyLine,
+    ];
 
     pub fn sector(self) -> Option<Sector> {
         match self {
             Template::Blank => None,
-            Template::Clinic => Some(Sector::Health),
+            Template::Clinic | Template::Appointments => Some(Sector::Health),
             Template::Supermarket => Some(Sector::Retail),
-            Template::Factory => Some(Sector::Industry),
+            Template::Factory | Template::AssemblyLine => Some(Sector::Industry),
             Template::Warehouse => Some(Sector::Logistics),
+            Template::CallCenter | Template::Restaurant => Some(Sector::Services),
         }
     }
 }
@@ -99,6 +116,7 @@ fn server(capacity: u32, service: Distribution) -> ServerConfig {
         failures: None,
         resources: vec![],
         resource_priority: 0,
+        priority_preemption: false,
     }
 }
 
@@ -115,7 +133,7 @@ fn staffed(fixed: f64) -> CostConfig {
 }
 
 fn need(pool: &str) -> Vec<ResourceNeed> {
-    vec![ResourceNeed { pool_id: pool.into(), units: 1 }]
+    vec![ResourceNeed { pool_id: pool.into(), units: 1, alternatives: vec![] }]
 }
 
 fn is_category(category: &str) -> Option<Condition> {
@@ -137,6 +155,10 @@ pub fn build(template: Template, lang: Lang) -> Project {
         Template::Supermarket => supermarket(&mut b),
         Template::Factory => factory(&mut b),
         Template::Warehouse => warehouse(&mut b),
+        Template::CallCenter => services::call_center(&mut b),
+        Template::Restaurant => services::restaurant(&mut b),
+        Template::Appointments => services::appointments(&mut b),
+        Template::AssemblyLine => services::assembly_line(&mut b),
     };
     let mut scenarios = vec![b.s.clone()];
     if let Some((node, value, title)) = change {

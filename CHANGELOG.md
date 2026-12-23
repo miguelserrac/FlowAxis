@@ -14,6 +14,11 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - **Start screen** with recent files (thumbnail, search, pin, open folder, duplicate, remove; moved files are marked), a template gallery by sector, your own templates (save, rename, delete, import and export) and unsaved work to recover. Settings decide whether to start there or in the last project.
 - **Autosave for each project**: work that was not saved is offered again after a crash, also when its file is opened.
 - **Version history** on this computer: every save keeps a version, with an optional note, that can be compared and restored.
+- **New blocks**: *Delay*; *Seize* and *Release*, which keep a bed, a table or a pallet across several steps; *Assign* (category, priority, attributes and counters); *Batch* and *Separate*; *Assembly*; and *Gate*, open by schedule. All of them take part in the deadlock detection.
+- **Arrivals by appointment** (agenda, lateness and no-shows) and **from a record** of instants.
+- Stations can **interrupt a service for a more urgent entity** and resume it later. Shared resources accept **alternatives** in order of preference. Every block accepts a **cost per use**.
+- **Real calendar**: start date, monthly seasonality, holidays and special days, to simulate months or years.
+- Four more templates: call centre, restaurant, appointments and assembly line.
 - Project properties, *Save a copy*, and a `.flowaxis` file dropped on the window opens it.
 - The left panel shows the blocks by category with a search box and an outline of the model.
 
@@ -32,6 +37,7 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - An entity held by a shortest-queue or overflow router kept waiting for one exit when another one became free.
 - An entity that repeats at its own station could block it forever.
 - The utilisation of a shared pool could exceed 100% when units were still in use after the end of a shift.
+- An entity at the head of a queue could overtake forever those already waiting outside the next block.
 - Failures of a station no longer change when a channel is added.
 - Numbers could change in the last decimal place each time a project was saved and opened.
 - Zero-length loops that never advance the clock stop the replication instead of hanging it.

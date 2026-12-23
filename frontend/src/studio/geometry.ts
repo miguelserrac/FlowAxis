@@ -1,5 +1,5 @@
 import { hasInput, hasOutput } from "../lib/model";
-import type { Edge, Graph, Node, NodeType } from "../lib/types";
+import type { Edge, Graph, Node } from "../lib/types";
 
 export interface Point {
   x: number;
@@ -14,20 +14,12 @@ export type Bezier = [Point, Point, Point, Point];
 /** Every block has the same size so that rows of the diagram stay straight. */
 const W = 162;
 const H = 72;
-export const SIZES: Record<NodeType, [number, number]> = {
-  source: [W, H],
-  queue: [W, H],
-  server: [W, H],
-  router: [W, H],
-  resource_pool: [W, H],
-  sink: [W, H],
-};
+export const SIZE = [W, H] as const;
 export const GRID = 10;
 export const snap = (v: number) => Math.round(v / GRID) * GRID;
 
 export const rectOf = (n: Node, offset?: Point): Rect => {
-  const [w, h] = SIZES[n.type];
-  return { x: n.x + (offset?.x ?? 0), y: n.y + (offset?.y ?? 0), w, h };
+  return { x: n.x + (offset?.x ?? 0), y: n.y + (offset?.y ?? 0), w: W, h: H };
 };
 export const outPort = (r: Rect): Point => ({ x: r.x + r.w, y: r.y + r.h / 2 });
 export const inPort = (r: Rect): Point => ({ x: r.x, y: r.y + r.h / 2 });

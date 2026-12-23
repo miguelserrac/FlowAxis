@@ -24,6 +24,7 @@ const SCHEMA_URI: &str = "flowaxis://schema/nodes";
 const INSTRUCTIONS: &str = "FlowAxis is a discrete-event simulator of queueing networks and operational flows. \
 Durations are in seconds, rates per hour, and a higher priority number is served first. \
 Weekly schedules have 168 hourly values starting on Monday 00:00. \
+A station keeps its shared resources during the service only; use seize and release to keep them across several blocks. \
 Typical workflow: get_model, edit with apply_batch_edits, validate_model, run_monte_carlo, diagnose_bottlenecks, compare_scenarios. \
 Edits aimed at a locked scenario are redirected to an unlocked variant, whose id is returned. \
 Read flowaxis://schema/nodes for the exact definition of nodes, distributions and rules.";

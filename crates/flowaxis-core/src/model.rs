@@ -101,21 +101,57 @@ impl Default for ProjectSettings {
     }
 }
 
-/// Position of the simulation start inside the week.
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
+}
+
+/// A date that departs from its weekly pattern.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SpecialDay {
+    /// `YYYY-MM-DD`, or `MM-DD` for a date that repeats every year.
+    pub date: String,
+    pub name: String,
+    /// Behaves like another day of the week, 0 = Monday ... 6 = Sunday.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follows: Option<u8>,
+    /// Multiplier of the arrivals; zero when nobody comes.
+    pub demand: f64,
+    /// Multiplier of the capacities that follow a schedule; zero to close.
+    /// Blocks without a schedule are always open.
+    pub capacity: f64,
+}
+
+impl Default for SpecialDay {
+    fn default() -> Self {
+        Self { date: String::new(), name: String::new(), follows: None, demand: 1.0, capacity: 1.0 }
+    }
+}
+
+/// Position of the simulation in the week and, with a start date, in the year.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Calendar {
     /// When false the clock is shown as elapsed time and starts on Monday 00:00.
     pub enabled: bool,
-    /// 0 = Monday ... 6 = Sunday.
+    /// 0 = Monday ... 6 = Sunday. Ignored when there is a start date.
     pub start_day: u8,
     /// Hour of the day, 0 to 23.99.
     pub start_hour: f64,
+    /// Date of the first day, `YYYY-MM-DD`. Months and special days need it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_date: Option<String>,
+    /// Multiplier of the arrivals in each month, January first; empty when
+    /// every month is the same.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub monthly: Vec<f64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub special_days: Vec<SpecialDay>,
 }
 
 impl Default for Calendar {
     fn default() -> Self {
-        Self { enabled: true, start_day: 0, start_hour: 0.0 }
+        Self { enabled: true, start_day: 0, start_hour: 0.0, start_date: None, monthly: Vec::new(), special_days: Vec::new() }
     }
 }
 
@@ -123,7 +159,9 @@ impl Calendar {
     /// Seconds between Monday 00:00 and the simulation start.
     pub fn offset_sec(&self) -> f64 {
         if self.enabled {
-            f64::from(self.start_day.min(6)) * 24.0 * HOUR + self.start_hour.clamp(0.0, 23.999) * HOUR
+            let date = self.start_date.as_deref().and_then(crate::calendar::parse_date);
+            let day = date.map_or(self.start_day.min(6), crate::calendar::weekday);
+            f64::from(day) * 24.0 * HOUR + self.start_hour.clamp(0.0, 23.999) * HOUR
         } else {
             0.0
         }
@@ -362,6 +400,14 @@ pub enum NodeKind {
     Router(RouterConfig),
     ResourcePool(PoolConfig),
     Sink(SinkConfig),
+    Delay(DelayConfig),
+    Seize(SeizeConfig),
+    Release(ReleaseConfig),
+    Assign(AssignConfig),
+    Batch(BatchConfig),
+    Separate(SeparateConfig),
+    Assembly(AssemblyConfig),
+    Gate(GateConfig),
 }
 
 impl NodeKind {
@@ -373,19 +419,64 @@ impl NodeKind {
             NodeKind::Router(_) => "router",
             NodeKind::ResourcePool(_) => "resource_pool",
             NodeKind::Sink(_) => "sink",
+            NodeKind::Delay(_) => "delay",
+            NodeKind::Seize(_) => "seize",
+            NodeKind::Release(_) => "release",
+            NodeKind::Assign(_) => "assign",
+            NodeKind::Batch(_) => "batch",
+            NodeKind::Separate(_) => "separate",
+            NodeKind::Assembly(_) => "assembly",
+            NodeKind::Gate(_) => "gate",
         }
     }
     /// Identifier of the weekly schedule used by the node, if any.
     pub fn schedule_id(&self) -> Option<&str> {
         match self {
             NodeKind::Source(c) => match &c.arrivals {
-                ArrivalProcess::Nhpp { schedule_id, .. } => Some(schedule_id),
+                ArrivalProcess::Nhpp { schedule_id, .. } | ArrivalProcess::Appointments { schedule_id, .. } => Some(schedule_id),
                 _ => None,
             },
             NodeKind::Server(c) => c.schedule_id.as_deref(),
             NodeKind::ResourcePool(c) => c.schedule_id.as_deref(),
+            NodeKind::Gate(c) => c.schedule_id.as_deref(),
             _ => None,
         }
+    }
+    /// Shared resources that the block takes.
+    pub fn needs(&self) -> &[ResourceNeed] {
+        match self {
+            NodeKind::Server(c) => &c.resources,
+            NodeKind::Seize(c) => &c.resources,
+            _ => &[],
+        }
+    }
+    /// Removes every reference to a node that no longer exists.
+    pub fn forget(&mut self, id: &str) {
+        let needs = match self {
+            NodeKind::Server(c) => &mut c.resources,
+            NodeKind::Seize(c) => &mut c.resources,
+            NodeKind::Queue(c) => {
+                c.divert_to.take_if(|d| d == id);
+                if let Some(r) = &mut c.reneging {
+                    r.divert_to.take_if(|d| d == id);
+                }
+                return;
+            }
+            NodeKind::Release(c) => return c.pools.retain(|p| p != id),
+            NodeKind::Assembly(c) => {
+                c.main_input.take_if(|d| d == id);
+                return c.pieces.retain(|p| p.from != id);
+            }
+            _ => return,
+        };
+        for r in needs.iter_mut() {
+            r.alternatives.retain(|a| a != id);
+            // The next best option takes the place of a deleted pool.
+            if r.pool_id == id && !r.alternatives.is_empty() {
+                r.pool_id = r.alternatives.remove(0);
+            }
+        }
+        needs.retain(|r| r.pool_id != id);
     }
 }
 
@@ -435,7 +526,36 @@ pub enum ArrivalProcess {
         #[serde(default = "one_f64")]
         multiplier: f64,
     },
+    /// Agenda: the schedule says how many appointments start in each hour,
+    /// evenly spread.
+    Appointments {
+        schedule_id: String,
+        /// Mean delay with respect to the appointment, in seconds; negative
+        /// when people come early.
+        #[serde(default)]
+        lateness_mean_sec: f64,
+        /// Standard deviation of that delay, in seconds.
+        #[serde(default)]
+        lateness_sd_sec: f64,
+        /// Share of appointments that nobody attends, 0 to 100.
+        #[serde(default)]
+        no_show_pct: f64,
+    },
+    /// Recorded arrivals, the same in every replication.
+    Trace {
+        /// Seconds since the start of the simulation, in increasing order.
+        times_sec: Vec<f64>,
+        /// Category of each arrival; empty to draw it from the classes.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        categories: Vec<String>,
+        /// Starts again after this time, in seconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeat_every_sec: Option<f64>,
+    },
 }
+
+/// Largest accepted number of recorded arrivals.
+pub const MAX_TRACE: usize = 50_000;
 
 /// Class of entities produced by a source.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -539,6 +659,17 @@ pub struct ResourceNeed {
     pub pool_id: String,
     #[serde(default = "one_u32")]
     pub units: u32,
+    /// Other pools that can provide the units, in order of preference, when
+    /// the first one has none free.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternatives: Vec<String>,
+}
+
+impl ResourceNeed {
+    /// Every pool that can meet the need, the preferred one first.
+    pub fn options(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.pool_id).chain(&self.alternatives)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -574,6 +705,10 @@ pub struct ServerConfig {
     /// Priority of this station when competing for shared resources.
     #[serde(default)]
     pub resource_priority: i32,
+    /// A more urgent entity interrupts the least urgent service, which later
+    /// continues where it was.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub priority_preemption: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -627,6 +762,133 @@ impl Default for SinkConfig {
     }
 }
 
+/// Time that passes without a limit of places: transport, drying, walking.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DelayConfig {
+    pub duration: Distribution,
+    /// Category-specific durations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overrides: Vec<ServiceOverride>,
+}
+
+/// Takes shared resources and keeps them until a `release` block, or until the
+/// entity leaves the system. Entities wait in the queue connected before it or,
+/// without one, in the block itself.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SeizeConfig {
+    pub resources: Vec<ResourceNeed>,
+    /// Priority when competing for the resources with other blocks.
+    pub priority: i32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReleaseConfig {
+    /// Pools to give back; empty for everything that the entity holds.
+    pub pools: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AssignOp {
+    #[default]
+    Set,
+    /// Adds to the current number; a missing attribute counts as zero.
+    Add,
+    Multiply,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Assignment {
+    /// `category`, `priority` or the name of an attribute.
+    pub target: String,
+    #[serde(default)]
+    pub op: AssignOp,
+    pub value: AttrInit,
+}
+
+/// Changes the category, the priority or the attributes, in order. Adding one
+/// to an attribute at each pass gives a counter of repetitions.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct AssignConfig {
+    pub operations: Vec<Assignment>,
+}
+
+/// Groups entities that continue together as one until a `separate` block.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BatchConfig {
+    pub size: u32,
+    /// An incomplete group leaves this long after its first entity arrived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_wait_sec: Option<f64>,
+    /// Only groups entities of the same category.
+    #[serde(default)]
+    pub by_category: bool,
+    /// Category of the group; that of its first entity when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SeparateMode {
+    /// Undoes a group; other entities pass unchanged.
+    #[default]
+    Split,
+    /// Adds copies. With several outputs, the original follows the first one
+    /// and each copy the next.
+    Duplicate,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SeparateConfig {
+    pub mode: SeparateMode,
+    /// Copies added to the original when duplicating.
+    pub copies: u32,
+}
+
+impl Default for SeparateConfig {
+    fn default() -> Self {
+        Self { mode: SeparateMode::Split, copies: 1 }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AssemblyPiece {
+    /// Block connected to the assembly.
+    pub from: String,
+    pub units: u32,
+}
+
+/// Waits for a piece from every connected block and joins them. The main piece
+/// continues; the others become part of it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct AssemblyConfig {
+    /// Units needed from each input; one from those not listed.
+    pub pieces: Vec<AssemblyPiece>,
+    /// Input that provides the main piece; the first connection when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub main_input: Option<String>,
+    /// Only joins copies of the same original entity.
+    pub same_origin: bool,
+}
+
+/// Lets entities through while its schedule is above zero.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct GateConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule_id: Option<String>,
+}
+
 /// Economic parameters of a node. Unused fields are zero.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -637,6 +899,9 @@ pub struct CostConfig {
     pub active_per_hour: f64,
     /// Extra cost per channel-hour or unit-hour while open but not busy.
     pub idle_per_hour: f64,
+    /// Cost of each service, resource use or passage.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub per_use: f64,
     /// Holding cost per entity-hour spent in the node.
     pub holding_per_hour: f64,
     /// Penalty for each entity that abandons at this node.

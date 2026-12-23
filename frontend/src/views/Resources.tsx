@@ -1,7 +1,7 @@
 import { ScheduleEditor } from "../editors/ScheduleEditor";
 import { useFormat } from "../lib/format";
 import { useT } from "../lib/i18n";
-import { capacityOf, createNode, createSchedule, freshId, freshName, patchNode, removeItems, usersOf } from "../lib/model";
+import { capacityOf, createNode, createSchedule, freshId, freshName, patchNode, removeItems, usersOf, usersOfPool } from "../lib/model";
 import { edit, select, setView, store, useApp, useScenario } from "../lib/store";
 import type { Node, NodeOf, Scenario, Schedule } from "../lib/types";
 import { bounds } from "../studio/geometry";
@@ -63,7 +63,7 @@ function Pools({ scenario }: { scenario: Scenario }) {
             </thead>
             <tbody>
               {pools.map((p) => {
-                const users = scenario.nodes.filter((n) => n.type === "server" && n.config.resources?.some((r) => r.pool_id === p.id));
+                const users = usersOfPool(scenario, p.id);
                 const u = stats(p.id)?.utilization.mean;
                 return (
                   <tr key={p.id}>

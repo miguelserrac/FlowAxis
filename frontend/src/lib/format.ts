@@ -96,9 +96,24 @@ export function formatter(): Formatter {
 }
 export const useFormat = (): Formatter => useApp(() => formatter());
 
-/** Position of a simulated instant: `Día 02 · Mié 14:22:10`. */
+const DAY_MS = 86400e3;
+/** Midnight UTC of a YYYY-MM-DD date, or null. */
+export function dateOf(text: string | undefined): number | null {
+  const m = /^(\d{4})-(\d\d)-(\d\d)$/.exec(text ?? "");
+  const at = m ? Date.UTC(+m[1], +m[2] - 1, +m[3]) : Number.NaN;
+  return m && new Date(at).toISOString().slice(0, 10) === text ? at : null;
+}
+
+/** Position of a simulated instant: `Día 02 · Mié 14:22:10`, or its date. */
 export function clockText(sec: number, cal: Calendar, lang: Lang): string {
   const d = DICTIONARIES[lang];
+  const first = cal.enabled ? dateOf(cal.start_date) : null;
+  if (first !== null) {
+    const at = Math.floor(cal.start_hour * 3600 + sec);
+    const day = new Date(first + Math.floor(at / 86400) * DAY_MS);
+    const date = day.toLocaleDateString(lang === "es" ? "es-ES" : "en-GB", { day: "2-digit", month: "short", year: "numeric", timeZone: "UTC" });
+    return `${d[`day.${(day.getUTCDay() + 6) % 7}` as "day.0"]} ${date} · ${new Date((at % 86400) * 1000).toISOString().slice(11, 19)}`;
+  }
   const offset = cal.enabled ? cal.start_day * 86400 + cal.start_hour * 3600 : 0;
   const at = Math.floor(offset + sec);
   const pad = (n: number) => String(n).padStart(2, "0");

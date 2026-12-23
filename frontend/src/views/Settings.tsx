@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
-import { useFormat } from "../lib/format";
+import { dateOf, useFormat } from "../lib/format";
 import { useT } from "../lib/i18n";
 import { ipc } from "../lib/ipc";
 import { setPreferences, toast, updateSettings, useApp } from "../lib/store";
 import type { HistoryEntry, Preferences, TimeUnit } from "../lib/types";
+import { YearSettings } from "./YearSettings";
 import { Button, cx, Field, NumberInput, Segmented, Select, Toggle } from "../ui/controls";
 
 const ACCENTS: Preferences["accent"][] = ["steel", "forest", "crimson", "graphite"];
@@ -16,6 +17,8 @@ export function SettingsView() {
   const project = useApp((s) => s.project);
   const set = (p: Partial<Preferences>) => void setPreferences(p);
   const cal = project?.settings.calendar;
+  const first = dateOf(cal?.start_date);
+  const weekday = first === null ? null : (new Date(first).getUTCDay() + 6) % 7;
   return (
     <div className="view">
       <div className="view-scroll settings">
@@ -104,8 +107,8 @@ export function SettingsView() {
               </Field>
               <Field label={t("settings.start_day")}>
                 <Select
-                  value={String(cal.start_day)}
-                  disabled={!cal.enabled}
+                  value={String(weekday ?? cal.start_day)}
+                  disabled={!cal.enabled || cal.start_date !== undefined}
                   options={[0, 1, 2, 3, 4, 5, 6].map((d) => ({ value: String(d), label: t(`day.${d}` as "day.0") }))}
                   onChange={(d) => updateSettings({ calendar: { ...cal, start_day: Number(d) } })}
                 />
@@ -115,6 +118,7 @@ export function SettingsView() {
               </Field>
               <Toggle checked={cal.enabled} label={t("settings.calendar")} hint={t("settings.calendar_hint")} onChange={(enabled) => updateSettings({ calendar: { ...cal, enabled } })} />
             </div>
+            {cal.enabled && <YearSettings calendar={cal} />}
           </section>
         )}
         <McpSection />

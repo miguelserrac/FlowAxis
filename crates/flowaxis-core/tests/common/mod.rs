@@ -35,6 +35,7 @@ pub fn server(capacity: u32, service: Distribution) -> ServerConfig {
         failures: None,
         resources: vec![],
         resource_priority: 0,
+        priority_preemption: false,
     }
 }
 pub fn pool(capacity: u32) -> NodeKind {

@@ -175,7 +175,7 @@ fn calendar_offset_shifts_the_profile() {
     // Only Tuesdays from 10:00 to 11:00.
     let values = (0..SLOTS).map(|h| if h == 34 { 500.0 } else { 0.0 }).collect();
     s.schedules = vec![Schedule { id: "p".into(), name: "p".into(), kind: ScheduleKind::Rate, values }];
-    let cal = Calendar { enabled: true, start_day: 1, start_hour: 10.0 };
+    let cal = Calendar { start_day: 1, start_hour: 10.0, ..Default::default() };
     let r = run_monte_carlo(&s, &cal, &cfg(1.0, 0.0, 50), &Control::default()).unwrap();
     close(kpi(&r, "throughput_per_hour"), 500.0, 0.03);
 }

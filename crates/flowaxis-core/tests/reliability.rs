@@ -165,7 +165,7 @@ fn traffic_equations_follow_rework_routes_pools_and_schedules() {
     src.classes = vec![class("a", 1.0, 0), class("b", 3.0, 0)];
     let mut quick = server(1, fixed(60.0));
     quick.service_overrides = vec![ServiceOverride { category: "b".into(), distribution: fixed(30.0) }];
-    quick.resources = vec![ResourceNeed { pool_id: "p".into(), units: 2 }];
+    quick.resources = vec![ResourceNeed { pool_id: "p".into(), units: 2, alternatives: vec![] }];
     let mut s = scenario(
         vec![
             node("src", NodeKind::Source(src)),
@@ -237,7 +237,7 @@ fn an_entity_keeps_its_service_time_whatever_the_order() {
 
 #[test]
 fn units_of_a_closed_shift_do_not_exceed_full_use() {
-    let need = ResourceNeed { pool_id: "p".into(), units: 1 };
+    let need = ResourceNeed { pool_id: "p".into(), units: 1, alternatives: vec![] };
     let mut s = line(every(3600.0), QueueConfig::default(), ServerConfig { resources: vec![need], ..server(1, fixed(3500.0)) });
     let values = (0..168).map(|h| f64::from(u8::from(h % 2 == 1))).collect();
     s.schedules.push(Schedule { id: "w".into(), name: "w".into(), kind: ScheduleKind::Capacity, values });

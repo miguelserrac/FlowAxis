@@ -7,6 +7,7 @@
 
 use crate::compile::*;
 use crate::model::{CompareOp, Discipline, RoutingRule, HOUR, SLOTS};
+use crate::special::norm_ppf;
 use crate::rng::{entity_key, Draw, Lane, Stream};
 use crate::stats::Sketch;
 use ordered_float::OrderedFloat;
@@ -17,10 +18,14 @@ use std::collections::{BTreeSet, BinaryHeap, VecDeque};
 use std::sync::Arc;
 
 mod audit;
+mod blocks;
 mod deadlock;
 
 /// Entities alive at which a run is declared unstable and stopped.
 pub const MAX_ALIVE: usize = 2_000_000;
+/// Time without arrivals after which a source is given up: the calendar repeats
+/// after 28 years.
+const ENDLESS: f64 = 28.0 * 366.0 * 24.0 * HOUR;
 /// Consecutive events at one instant that reveal an endless loop.
 const MAX_STALL: u32 = 20_000_000;
 
@@ -34,8 +39,13 @@ enum Ev {
     Shift { node: u32 },
     Fail { node: u32, ch: u32 },
     Repair { node: u32, ch: u32 },
+    /// End of the patience in a queue, or of the time to complete a group.
     Renege { ent: u32, stamp: u32 },
     WarmupEnd,
+    /// End of a delay.
+    Due { node: u32, ent: u32 },
+    /// Time to prepare the appointments of one more hour.
+    Plan { node: u32 },
 }
 
 /// Entry of the future event list. `(time, seq)` is a strict total order, which
@@ -71,12 +81,38 @@ struct Entity {
     /// Visits to the nodes that belong to a cycle.
     visits: SmallVec<[(u32, u32); 1]>,
     attrs: SmallVec<[(u16, AttrVal); 2]>,
+    /// Order of its arrival at the current queue.
+    entered: u64,
+    /// Only present in the entities that need it.
+    extra: Option<Box<Extra>>,
+}
+
+/// Units taken from each pool.
+type Units = SmallVec<[(u32, u32); 2]>;
+
+/// Less common state of an entity.
+#[derive(Debug, Clone, Default)]
+struct Extra {
+    /// Resources kept until they are released.
+    held: Units,
+    /// Entities grouped inside this one.
+    members: Vec<u32>,
+    /// Identity of the entity that this one is a copy of.
+    origin: Option<u64>,
+    /// Interrupted work: phase, time left and total time.
+    paused: Option<(Phase, f64, f64)>,
+}
+
+impl Entity {
+    fn origin(&self) -> u64 {
+        self.extra.as_ref().and_then(|x| x.origin).unwrap_or(self.key)
+    }
 }
 
 type QueueKey = (Time, u64);
 
-/// Pending resource request: station priority, entity priority, order, station
-/// and channel.
+/// Pending resource request: block priority, entity priority, order, block and
+/// channel (stations) or entity (`seize`).
 type Request = (Reverse<i32>, Reverse<i32>, u64, u32, u32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,7 +134,8 @@ struct Channel {
     on: bool,
     down: bool,
     running: bool,
-    holds: bool,
+    /// Resources in use.
+    holds: Units,
     gen: u32,
     class: u8,
     last_category: u32,
@@ -200,6 +237,8 @@ struct NodeRt {
     target_open: u32,
     /// Units in use (pools), entities generated (sources), turn (round robin).
     tally: u32,
+    /// Recorded arrivals used, or hours of the agenda already prepared.
+    cursor: u32,
 }
 
 enum Work {
@@ -215,6 +254,9 @@ pub struct Totals {
     pub completed: u64,
     pub other_exits: u64,
     pub abandoned: u64,
+    /// Entities added as copies and joined to others.
+    pub copies: u64,
+    pub merged: u64,
     pub sla_ok: u64,
     pub sla_measured: u64,
     pub lead_sum: f64,
@@ -312,8 +354,13 @@ pub struct Engine {
     pub totals: Totals,
     pub series: Option<SeriesAcc>,
     work: VecDeque<Work>,
+    /// Requests of the stations. Those of a `seize` are in its own list.
     requests: BTreeSet<Request>,
     waiting_total: u32,
+    /// Groups, which are not counted as entities.
+    carriers: u32,
+    /// Last connection crossed by the latest routing decision.
+    via: u32,
     /// Simulation time at which statistics started.
     origin: f64,
     pub warm: bool,
@@ -322,6 +369,8 @@ pub struct Engine {
     pub deadlock: Option<Deadlock>,
     /// A holder started to wait since the last check for circular waits.
     suspect: bool,
+    /// Events processed when the next check is due.
+    next_check: u64,
     /// Events processed without advancing the clock.
     stall: u32,
     master: (u64, u32),
@@ -338,9 +387,10 @@ impl Engine {
         let nodes: Vec<NodeRt> = m
             .nodes
             .iter()
-            .map(|n| {
+            .zip(&m.peak)
+            .map(|(n, peak)| {
                 let s = |l| Stream::new(o.seed, o.replica, n.key, l);
-                let channels = if matches!(n.kind, CKind::Server(_)) { n.capacity.peak() } else { 0 };
+                let channels = if matches!(n.kind, CKind::Server(_)) { *peak } else { 0 };
                 // Every channel fails on its own: adding one leaves the rest as they were.
                 let chaos = |ch: u32| Stream::new(o.seed, o.replica, n.key.wrapping_add(u64::from(ch).wrapping_mul(0x9E37_79B9)), Lane::Chaos);
                 NodeRt {
@@ -352,6 +402,7 @@ impl Engine {
                     open: 0,
                     target_open: 0,
                     tally: 0,
+                    cursor: 0,
                 }
             })
             .collect();
@@ -370,12 +421,15 @@ impl Engine {
             work: VecDeque::new(),
             requests: BTreeSet::new(),
             waiting_total: 0,
+            carriers: 0,
+            via: NONE,
             origin: 0.0,
             warm: o.warmup_sec <= 0.0,
             events: 0,
             unstable: false,
             deadlock: None,
             suspect: false,
+            next_check: 0,
             stall: 0,
             master: (o.seed, o.replica),
             probe: (NONE, SmallVec::new()),
@@ -395,9 +449,10 @@ impl Engine {
         for i in 0..m.nodes.len() as u32 {
             let node = &m.nodes[i as usize];
             match &node.kind {
+                CKind::Source(CSource { arrival: CArrival::Agenda { .. }, .. }) => self.plan(i),
                 CKind::Source(_) => self.schedule_arrival(i),
                 CKind::Server(s) => {
-                    self.apply_capacity(i, node.capacity.at(m.week_offset));
+                    self.apply_capacity(i, node.capacity.at(&m.clock, 0.0));
                     self.schedule_shift(i);
                     if let Some((mtbf, _)) = &s.failures {
                         for ch in 0..self.nodes[i as usize].channels.len() as u32 {
@@ -406,8 +461,8 @@ impl Engine {
                         }
                     }
                 }
-                CKind::Pool => {
-                    self.apply_capacity(i, node.capacity.at(m.week_offset));
+                CKind::Pool | CKind::Queue(CQueue { gated: true, .. }) => {
+                    self.apply_capacity(i, node.capacity.at(&m.clock, 0.0));
                     self.schedule_shift(i);
                 }
                 _ => {}
@@ -426,7 +481,7 @@ impl Engine {
     }
     /// Entities currently in the system.
     pub fn wip(&self) -> u32 {
-        self.ents.len() as u32
+        self.ents.len() as u32 - self.carriers
     }
     pub fn take_moves(&mut self) -> Vec<Move> {
         std::mem::take(&mut self.moves)
@@ -481,10 +536,20 @@ impl Engine {
         if self.ents.len() > MAX_ALIVE || self.stall > MAX_STALL {
             self.unstable = true;
         }
-        if std::mem::take(&mut self.suspect) && self.m.deadlock_risk {
-            self.deadlock = self.find_deadlock();
+        if self.suspect && self.events >= self.next_check {
+            self.check_waits();
         }
         true
+    }
+
+    /// Looks for circular waits. The effort grows with the entities inside, so
+    /// with many of them it is not made at every event.
+    fn check_waits(&mut self) {
+        self.suspect = false;
+        if self.m.deadlock_risk {
+            self.next_check = self.events + self.ents.len() as u64 / 16;
+            self.deadlock = self.find_deadlock();
+        }
     }
 
     /// The run cannot continue: it is unstable or deadlocked.
@@ -494,19 +559,23 @@ impl Engine {
     /// Entities still in the system, with their time since arrival.
     pub fn unfinished(&self) -> Unfinished {
         let (mut sum, mut max) = (0.0, 0.0f64);
-        for (_, e) in &self.ents {
+        let inside = |e: &Entity| e.extra.as_ref().is_none_or(|x| x.members.is_empty());
+        for (_, e) in self.ents.iter().filter(|(_, e)| inside(e)) {
             let age = self.now - e.created_at;
             sum += age;
             max = max.max(age);
         }
-        let n = self.ents.len();
-        Unfinished { count: n as u32, age_mean: if n > 0 { sum / n as f64 } else { 0.0 }, age_max: max }
+        let n = self.wip();
+        Unfinished { count: n, age_mean: if n > 0 { sum / f64::from(n) } else { 0.0 }, age_max: max }
     }
 
     /// Runs until `t` (inclusive) or until the run has to stop. A deadlocked
     /// run keeps the instant at which it happened.
     pub fn run_until(&mut self, t: f64) {
         while !self.stopped() && self.step(t) {}
+        if self.suspect && !self.stopped() {
+            self.check_waits();
+        }
         if self.now < t && self.deadlock.is_none() {
             self.advance(t);
         }
@@ -514,7 +583,7 @@ impl Engine {
 
     /// Moves the clock, integrating the state that was in force until `t`.
     fn advance(&mut self, t: f64) {
-        let wip = self.ents.len() as u32;
+        let wip = self.wip();
         let dt = t - self.totals.wip_last;
         if dt > 0.0 {
             self.totals.wip_area += dt * f64::from(wip);
@@ -529,7 +598,7 @@ impl Engine {
 
     /// Extends the evolution of a frozen network up to `t`: nothing moves.
     pub fn freeze_series(&mut self, t: f64) {
-        let wip = self.ents.len() as u32;
+        let wip = self.wip();
         if let Some(s) = &mut self.series {
             s.advance(t, wip, self.waiting_total);
         }
@@ -551,7 +620,7 @@ impl Engine {
             }
             Ev::Shift { node } => {
                 let m = self.m.clone();
-                let cap = m.nodes[node as usize].capacity.at(m.week_offset + self.now);
+                let cap = m.nodes[node as usize].capacity.at(&m.clock, self.now);
                 self.apply_capacity(node, cap);
                 self.schedule_shift(node);
             }
@@ -564,6 +633,8 @@ impl Engine {
                 }
             }
             Ev::WarmupEnd => self.reset_statistics(),
+            Ev::Due { node, ent } => self.on_due(node, ent),
+            Ev::Plan { node } => self.plan(node),
         }
     }
 
@@ -608,6 +679,31 @@ impl Engine {
             return;
         }
         let delay = match &s.arrival {
+            CArrival::Agenda { .. } => return,
+            CArrival::Trace { times, every, .. } => {
+                let (n, k) = (times.len() as u32, rt.cursor);
+                if n == 0 || (k >= n && every.is_infinite()) {
+                    return;
+                }
+                rt.cursor += 1;
+                let round = if k >= n { f64::from(k / n) * every } else { 0.0 };
+                (times[(k % n) as usize] + round - self.now).max(0.0)
+            }
+            CArrival::Renewal(d) if m.clock.varies() => {
+                // The time between arrivals passes faster on busy days.
+                let (mut left, mut t) = (d.sample(&mut rt.main), self.now);
+                loop {
+                    let (demand, end) = (m.clock.demand(t), m.clock.next_day(t));
+                    if left <= (end - t) * demand {
+                        break t + if demand > 0.0 { left / demand } else { 0.0 } - self.now;
+                    }
+                    left -= (end - t) * demand;
+                    t = end;
+                    if t - self.now > ENDLESS {
+                        return;
+                    }
+                }
+            }
             CArrival::Renewal(d) => d.sample(&mut rt.main),
             CArrival::Nhpp { rates, max } => {
                 if *max <= 0.0 {
@@ -618,13 +714,44 @@ impl Engine {
                 let mut t = self.now;
                 loop {
                     t += rt.main.exp(1.0 / max);
-                    if rt.main.u01() * max <= rates[slot(m.week_offset + t)] {
+                    if rt.main.u01() * max <= rates[m.clock.slot(t)] * m.clock.demand(t) {
                         break t - self.now;
+                    }
+                    if t - self.now > ENDLESS {
+                        return;
                     }
                 }
             }
         };
         self.schedule(delay, Ev::Arrival { node });
+    }
+
+    /// Prepares the appointments that may arrive from now on, hour by hour.
+    fn plan(&mut self, node: u32) {
+        let m = self.m.clone();
+        let CKind::Source(CSource { arrival: CArrival::Agenda { counts, mean, sd, no_show, lead }, .. }) = &m.nodes[node as usize].kind else {
+            return;
+        };
+        let ahead = f64::from(*lead) * HOUR;
+        loop {
+            // The hour in course may have started before the simulation.
+            let hour = m.clock.next_hour(0.0, self.nodes[node as usize].cursor as usize);
+            if hour - ahead > self.now {
+                self.schedule(hour - ahead - self.now, Ev::Plan { node });
+                return;
+            }
+            let rt = &mut self.nodes[node as usize];
+            rt.cursor += 1;
+            let n = (counts[m.clock.slot(hour)] * m.clock.demand(hour)).round() as u32;
+            for i in 0..n {
+                let at = hour + HOUR * f64::from(i) / f64::from(n);
+                let rt = &mut self.nodes[node as usize];
+                let (show, late) = (rt.main.u01() >= *no_show, norm_ppf(rt.main.u01()).clamp(-5.0, 5.0));
+                if show && at >= 0.0 {
+                    self.schedule((at + mean + sd * late - self.now).max(0.0), Ev::Arrival { node });
+                }
+            }
+        }
     }
 
     fn on_arrival(&mut self, node: u32) {
@@ -637,7 +764,10 @@ impl Engine {
             let rt = &mut self.nodes[node as usize];
             rt.tally += 1;
             let u = rt.aux.u01();
-            let class = s.classes.iter().find(|c| u <= c.cum_weight).unwrap_or(&s.classes[s.classes.len() - 1]);
+            let class = match &s.arrival {
+                CArrival::Trace { classes, .. } if !classes.is_empty() => &s.classes[classes[(rt.cursor as usize - 1) % classes.len()] as usize],
+                _ => s.classes.iter().find(|c| u <= c.cum_weight).unwrap_or(&s.classes[s.classes.len() - 1]),
+            };
             let attrs = class
                 .attrs
                 .iter()
@@ -667,33 +797,58 @@ impl Engine {
                 last_node: node,
                 visits: SmallVec::new(),
                 attrs,
+                entered: 0,
+                extra: None,
             }) as u32;
             self.totals.arrivals += 1;
             self.acc[node as usize].arrivals += 1;
-            self.send_from_source(node, ent);
+            self.forward(ent, node);
             self.drain();
         }
         self.schedule_arrival(node);
     }
 
-    fn send_from_source(&mut self, node: u32, ent: u32) {
+    /// Sends an entity to the next node or, without room there, keeps it
+    /// waiting in this one.
+    fn forward(&mut self, ent: u32, node: u32) {
         let t = self.route(ent, node);
         if t == NONE {
             self.abandon(ent, node);
-        } else if self.can_accept(t) {
+        } else if self.accepts(ent, node, t) {
             self.deliver(ent, t);
-        } else if matches!(self.m.nodes[t as usize].kind, CKind::Server(_)) {
-            // A station without buffer rejects arrivals when full (loss system).
-            self.acc[t as usize].balked += 1;
-            self.abandon(ent, t);
+        } else if let Some(s) = self.turned_away(node, t) {
+            self.acc[s as usize].balked += 1;
+            self.abandon(ent, s);
         } else {
-            self.ents[ent as usize].mark = self.now;
             self.add(node, C::Waiting, 1);
             self.add(node, C::Wip, 1);
             self.waiting_total += 1;
-            self.add(t, C::BlockedOnMe, 1);
-            self.nodes[t as usize].waiters.push_back(Waiter { node, ch: NONE, ent, flexible: self.flexible });
+            self.block(ent, node, NONE, t);
         }
+    }
+
+    /// A station without buffer rejects arrivals when full (loss system).
+    fn turned_away(&self, from: u32, t: u32) -> Option<u32> {
+        let station = |t: u32| matches!(self.m.nodes[t as usize].kind, CKind::Server(_));
+        if !matches!(self.m.nodes[from as usize].kind, CKind::Source(_)) {
+            None
+        } else if station(t) {
+            Some(t)
+        } else if self.m.passes_through(t) {
+            let next = self.m.reachable_targets(t);
+            next.first().copied().filter(|_| next.iter().all(|t| station(*t)))
+        } else {
+            None
+        }
+    }
+
+    /// Registers an entity that waits for room in `t` where it is.
+    fn block(&mut self, ent: u32, node: u32, ch: u32, t: u32) {
+        self.ents[ent as usize].mark = self.now;
+        self.add(t, C::BlockedOnMe, 1);
+        self.nodes[t as usize].waiters.push_back(Waiter { node, ch, ent, flexible: self.flexible });
+        self.release_early(ent, t);
+        self.suspect |= ch != NONE || self.holds(ent);
     }
 
     // ----------------------------------------------------------------- routing
@@ -711,19 +866,23 @@ impl Engine {
             let out = m.out(from);
             pos = match out.len() {
                 0 => return NONE,
-                1 => m.edges[out[0] as usize].to,
+                1 => self.cross(out[0]),
                 _ if matches!(m.nodes[from as usize].kind, CKind::Queue(_)) => {
                     // A queue with several outputs feeds the first free one.
                     fixed = false;
                     for e in out {
-                        let t = self.route_through(ent, m.edges[*e as usize].to, false);
-                        if t != NONE && self.can_accept(t) {
+                        let first = self.cross(*e);
+                        let t = self.route_through(ent, first, false);
+                        if t != NONE && self.accepts(ent, from, t) {
                             return t;
                         }
                     }
-                    m.edges[out[0] as usize].to
+                    self.cross(out[0])
                 }
-                _ => m.edges[self.pick_weighted(ent, from) as usize].to,
+                _ => {
+                    let e = self.pick_weighted(ent, from);
+                    self.cross(e)
+                }
             };
         }
         self.route_through(ent, pos, fixed)
@@ -783,8 +942,15 @@ impl Engine {
             } else {
                 self.probe.1.push(pos);
             }
-            pos = m.edges[edge as usize].to;
+            pos = self.cross(edge);
         }
+    }
+
+    /// Follows a connection.
+    #[inline]
+    fn cross(&mut self, edge: u32) -> u32 {
+        self.via = edge;
+        self.m.edges[edge as usize].to
     }
 
     /// Records that an entity went through a router.
@@ -868,6 +1034,17 @@ impl Engine {
             CKind::Router { .. } => {
                 self.m.out(t).iter().map(|e| self.load(self.m.edges[*e as usize].to)).min().unwrap_or(CLOSED)
             }
+            _ if self.m.passes_through(t) => {
+                let next = self.m.out(t).iter().map(|e| self.load(self.m.edges[*e as usize].to)).min().unwrap_or(CLOSED);
+                next.saturating_add(self.nodes[t as usize].waiters.len() as i64 + self.waiting_at(t))
+            }
+            CKind::Seize => {
+                // Requests ahead minus those that the free units can meet.
+                let needs = &self.m.nodes[t as usize].needs;
+                let free = |p: u32| i64::from(self.nodes[p as usize].target_open) - i64::from(self.nodes[p as usize].tally);
+                let lots = needs.iter().map(|n| n.options.iter().map(|p| free(*p).max(0) / i64::from(n.units.max(1))).sum()).min();
+                self.waiting_at(t) - lots.unwrap_or(0)
+            }
             _ => 0,
         }
     }
@@ -882,14 +1059,32 @@ impl Engine {
             CKind::Queue(q) => (self.nodes[t as usize].queue.len() as u32) < q.capacity,
             CKind::Server(_) => self.nodes[t as usize].channels.iter().any(Channel::free),
             CKind::Router { .. } => self.m.out(t).iter().any(|e| self.has_room(self.m.edges[*e as usize].to)),
-            _ => true,
+            CKind::Seize => self.available(t),
+            _ => self.can_accept(t),
         }
     }
 
     /// Whether an entity can be handed over now. A full balking queue accepts
     /// the hand-over and rejects the entity itself.
     fn can_accept(&self, t: u32) -> bool {
-        matches!(&self.m.nodes[t as usize].kind, CKind::Queue(q) if !q.blocking) || self.has_room(t)
+        let next = || self.m.out(t).iter().any(|e| self.can_accept(self.m.edges[*e as usize].to));
+        match &self.m.nodes[t as usize].kind {
+            CKind::Queue(q) => !q.blocking || self.has_room(t),
+            CKind::Server(_) => self.has_room(t),
+            CKind::Router { .. } => next(),
+            // They keep at most what could not go on after passing.
+            _ if self.m.passes_through(t) => self.waiting_at(t) == 0 && next(),
+            _ => true,
+        }
+    }
+
+    /// Whether `t` takes this entity now: the urgent ones may displace others,
+    /// and nobody leaves a queue for a block without free resources.
+    fn accepts(&self, ent: u32, from: u32, t: u32) -> bool {
+        match (&self.m.nodes[from as usize].kind, &self.m.nodes[t as usize].kind) {
+            (CKind::Queue(_), CKind::Seize) => self.available(t),
+            _ => self.can_accept(t) || self.victim(ent, t).is_some(),
+        }
     }
 
     // ---------------------------------------------------------------- delivery
@@ -927,7 +1122,23 @@ impl Engine {
             }
             CKind::Server(_) => self.occupy(ent, t),
             CKind::Sink { sla, completes } => self.complete(ent, t, *sla, *completes),
-            _ => {}
+            CKind::Delay { .. } => self.start_delay(ent, t),
+            CKind::Seize => self.ask(ent, t),
+            CKind::Release(pools) => {
+                self.release(ent, pools);
+                self.acc[t as usize].served += 1;
+                self.forward(ent, t);
+            }
+            CKind::Assign(ops) => {
+                self.assign(ent, t, ops);
+                self.acc[t as usize].served += 1;
+                self.forward(ent, t);
+            }
+            CKind::Batch(b) => self.join_batch(ent, t, b),
+            CKind::Separate { copies: 0 } => self.split(ent, t),
+            CKind::Separate { copies } => self.duplicate(ent, t, *copies),
+            CKind::Assembly(a) => self.join_assembly(ent, t, a),
+            CKind::Source(_) | CKind::Router { .. } | CKind::Pool => {}
         }
     }
 
@@ -936,7 +1147,7 @@ impl Engine {
         if to != NONE {
             self.ents[ent as usize].route_pos = to;
             let t = self.route(ent, from);
-            if t != NONE && t != from && self.has_room(t) {
+            if t != NONE && t != from && (self.has_room(t) || matches!(self.m.nodes[t as usize].kind, CKind::Seize)) {
                 self.deliver(ent, t);
                 return;
             }
@@ -945,15 +1156,20 @@ impl Engine {
     }
 
     fn abandon(&mut self, ent: u32, node: u32) {
-        self.totals.abandoned += 1;
-        self.acc[node as usize].lost += 1;
-        self.ents.remove(ent as usize);
+        let n = self.take_out(ent).len() as u64;
+        self.totals.abandoned += n;
+        self.acc[node as usize].lost += n;
     }
 
     fn complete(&mut self, ent: u32, t: u32, sla: f64, completes: bool) {
+        for e in self.take_out(ent) {
+            self.finish(&e, t, sla, completes);
+        }
+    }
+
+    fn finish(&mut self, e: &Entity, t: u32, sla: f64, completes: bool) {
         self.acc[t as usize].served += 1;
         if completes {
-            let e = &self.ents[ent as usize];
             let lead = self.now - e.created_at;
             let (wait, value) = (e.wait_time, e.value_added_time);
             let tot = &mut self.totals;
@@ -982,7 +1198,6 @@ impl Engine {
         } else {
             self.totals.other_exits += 1;
         }
-        self.ents.remove(ent as usize);
     }
 
     // ------------------------------------------------------------------ queues
@@ -1010,6 +1225,7 @@ impl Engine {
         let e = &mut self.ents[ent as usize];
         e.mark = self.now;
         e.queue_key = key;
+        e.entered = order;
         // Identifies this visit; zero means "not waiting".
         e.stamp = (order as u32).max(1);
         let stamp = e.stamp;
@@ -1017,7 +1233,11 @@ impl Engine {
         self.add(t, C::Waiting, 1);
         self.add(t, C::Wip, 1);
         self.waiting_total += 1;
+        self.suspect |= self.holds(ent);
         self.release_queue(t);
+        if q.to_seize {
+            self.work.push_back(Work::Grant);
+        }
         // Only entities that really wait need an impatience timer.
         if let Some(p) = &q.patience {
             if self.ents.get(ent as usize).is_some_and(|e| e.stamp == stamp) {
@@ -1039,6 +1259,19 @@ impl Engine {
         self.add(q, C::Wip, -1);
         self.waiting_total -= 1;
         self.work.push_back(Work::Room(q));
+        if matches!(&self.m.nodes[q as usize].kind, CKind::Queue(c) if c.to_seize) {
+            self.work.push_back(Work::Grant);
+        }
+    }
+
+    /// Takes an entity out of its queue because it goes on.
+    fn leave_queue(&mut self, ent: u32, q: u32) {
+        let waited = self.now - self.ents[ent as usize].mark;
+        let a = &mut self.acc[q as usize];
+        a.wait_sum += waited;
+        a.wait_count += 1;
+        a.served += 1;
+        self.dequeue(ent, q);
     }
 
     /// Releases entities from the head of a queue while they can move on.
@@ -1047,23 +1280,31 @@ impl Engine {
     }
 
     fn release_one(&mut self, q: u32) -> bool {
-        let Some(&(_, ent)) = self.nodes[q as usize].queue.first() else { return false };
-        let t = self.route(ent, q);
-        if t == NONE || t == q || !self.can_accept(t) {
+        let rt = &self.nodes[q as usize];
+        let Some(&(_, ent)) = rt.queue.first() else { return false };
+        if rt.target_open == 0 && matches!(self.m.nodes[q as usize].kind, CKind::Queue(CQueue { gated: true, .. })) {
             return false;
         }
-        let waited = self.now - self.ents[ent as usize].mark;
-        let a = &mut self.acc[q as usize];
-        a.wait_sum += waited;
-        a.wait_count += 1;
-        a.served += 1;
-        self.dequeue(ent, q);
+        let t = self.route(ent, q);
+        // Resources are granted by priority among all the blocks that want them.
+        if t == NONE || t == q || matches!(self.m.nodes[t as usize].kind, CKind::Seize) || !self.accepts(ent, q, t) {
+            return false;
+        }
+        // Whoever was already waiting outside for that room goes first.
+        if !self.nodes[t as usize].waiters.is_empty() && self.can_accept(t) {
+            return false;
+        }
+        self.leave_queue(ent, q);
         self.deliver(ent, t);
         true
     }
 
     fn on_renege(&mut self, ent: u32) {
         let q = self.ents[ent as usize].last_node;
+        if let CKind::Batch(_) = &self.m.nodes[q as usize].kind {
+            let group = self.ents[ent as usize].queue_key.0;
+            return self.close_batch(q, group);
+        }
         let CKind::Queue(c) = &self.m.nodes[q as usize].kind else { return };
         let to = c.renege_to;
         self.dequeue(ent, q);
@@ -1076,13 +1317,17 @@ impl Engine {
     /// Room appeared in a node: admit blocked holders first, then the queues
     /// that feed it, choosing the most urgent head among them.
     fn fill_room(&mut self, node: u32) {
+        let m = self.m.clone();
+        let urgent = matches!(&m.nodes[node as usize].kind, CKind::Server(c) if c.urgent_first);
+        if urgent {
+            self.fill_urgent(node);
+        }
         while self.has_room(node) {
             let Some(w) = self.nodes[node as usize].waiters.pop_front() else { break };
             // A decision that depends on the state is taken again.
             let now = if w.flexible { self.route(w.ent, w.node) } else { node };
             self.admit(w, node, if now != NONE && self.has_room(now) { now } else { node });
         }
-        let m = self.m.clone();
         // Holders blocked by an alternative of this node can come here instead.
         for s in m.siblings(node) {
             let mut i = 0;
@@ -1096,22 +1341,34 @@ impl Engine {
                 }
             }
         }
-        let feeders = m.feeders(node);
-        if feeders.is_empty() {
-            return;
+        if !urgent && !m.feeders(node).is_empty() && !matches!(m.nodes[node as usize].kind, CKind::Seize) {
+            self.fill_from_queues(node);
         }
+        // Blocks that only pass entities on have room when the next one does.
+        for p in m.through(node) {
+            self.fill_room(*p);
+        }
+    }
+
+    /// Queue whose head is the most urgent, or has waited longest.
+    fn best_feeder(&self, node: u32, skip: &[u32]) -> Option<(i64, u32)> {
+        self.m
+            .feeders(node)
+            .iter()
+            .filter(|q| !skip.contains(q))
+            .filter_map(|q| {
+                let head = self.nodes[*q as usize].queue.first()?.1;
+                let e = &self.ents[head as usize];
+                Some((Reverse(e.priority), OrderedFloat(e.mark), *q))
+            })
+            .min()
+            .map(|b| (i64::from(b.0 .0), b.2))
+    }
+
+    fn fill_from_queues(&mut self, node: u32) {
         let mut skip: SmallVec<[u32; 4]> = SmallVec::new();
         while self.has_room(node) {
-            let best = feeders
-                .iter()
-                .filter(|q| !skip.contains(q))
-                .filter_map(|q| {
-                    let head = self.nodes[*q as usize].queue.first()?.1;
-                    let e = &self.ents[head as usize];
-                    Some((Reverse(e.priority), OrderedFloat(e.mark), *q))
-                })
-                .min();
-            let Some((_, _, q)) = best else { break };
+            let Some((_, q)) = self.best_feeder(node, &skip) else { break };
             if self.release_one(q) {
                 // The next head may be bound for another free destination.
                 self.work.push_back(Work::ReleaseQueue(q));
@@ -1131,6 +1388,9 @@ impl Engine {
             self.add(w.node, C::Waiting, -1);
             self.add(w.node, C::Wip, -1);
             self.waiting_total -= 1;
+            if self.m.passes_through(w.node) {
+                self.work.push_back(Work::Room(w.node));
+            }
         } else {
             self.vacate(w.node, w.ch);
         }
@@ -1140,19 +1400,21 @@ impl Engine {
     // ---------------------------------------------------------------- stations
 
     fn occupy(&mut self, ent: u32, s: u32) {
-        let m = self.m.clone();
-        let CKind::Server(cfg) = &m.nodes[s as usize].kind else { return };
-        let Some(ch) = self.nodes[s as usize].channels.iter().position(Channel::free) else { return };
+        let free = |e: &Self| e.nodes[s as usize].channels.iter().position(Channel::free);
+        if let (None, Some(v)) = (free(self), self.victim(ent, s)) {
+            self.interrupt(s, v);
+        }
+        let Some(ch) = free(self) else { return };
         self.ents[ent as usize].mark = self.now;
         self.add(s, C::Wip, 1);
         let c = &mut self.nodes[s as usize].channels[ch];
         c.ent = ent;
-        self.seat(s, ch as u32, cfg);
+        self.seat(s, ch as u32);
     }
 
     /// Prepares the service of the entity that a channel already has.
-    fn seat(&mut self, s: u32, ch: u32, cfg: &CServer) {
-        if cfg.needs.is_empty() {
+    fn seat(&mut self, s: u32, ch: u32) {
+        if self.m.nodes[s as usize].needs.is_empty() {
             self.begin(s, ch);
         } else {
             let c = &mut self.nodes[s as usize].channels[ch as usize];
@@ -1162,17 +1424,37 @@ impl Engine {
         }
     }
 
-    fn request(&mut self, s: u32, ch: u32) {
+    /// Goes on with a suspended phase, asking for the resources again.
+    fn proceed(&mut self, s: u32, ch: u32, phase: Phase) {
+        let free = self.m.nodes[s as usize].needs.is_empty();
+        let c = &mut self.nodes[s as usize].channels[ch as usize];
+        if free {
+            c.phase = phase;
+            self.resume(s, ch);
+        } else {
+            c.resume = phase;
+            c.phase = Phase::WaitResource;
+            self.request(s, ch);
+        }
+    }
+
+    /// Counts a request in the pools that it prefers.
+    fn count_request(&mut self, node: u32, delta: i32) {
         let m = self.m.clone();
-        let CKind::Server(cfg) = &m.nodes[s as usize].kind else { return };
+        for n in &m.nodes[node as usize].needs {
+            self.add(n.options[0], C::Waiting, delta);
+            self.acc[n.options[0] as usize].arrivals += u64::from(delta > 0);
+        }
+    }
+
+    fn request(&mut self, s: u32, ch: u32) {
         self.seq += 1;
         let c = &self.nodes[s as usize].channels[ch as usize];
         let prio = self.ents[c.ent as usize].priority;
-        self.requests.insert((Reverse(cfg.resource_priority), Reverse(prio), self.seq, s, ch));
-        for (p, _) in &cfg.needs {
-            self.add(*p, C::Waiting, 1);
-            self.acc[*p as usize].arrivals += 1;
-        }
+        let ent = c.ent;
+        self.requests.insert((Reverse(self.m.nodes[s as usize].need_priority), Reverse(prio), self.seq, s, ch));
+        self.count_request(s, 1);
+        self.suspect |= self.holds(ent);
         self.reclass(s, ch);
         self.work.push_back(Work::Grant);
     }
@@ -1181,50 +1463,73 @@ impl Engine {
     /// once (no deadlocks) and reserves the pools it is missing, so that large
     /// requests are not starved by small ones behind them.
     fn grant_resources(&mut self) {
-        if self.requests.is_empty() {
+        let m = self.m.clone();
+        let mut heads = self.heads();
+        if self.requests.is_empty() && heads.is_empty() {
             return;
         }
-        let m = self.m.clone();
+        heads.sort_unstable();
+        let mut heads = heads.into_iter().peekable();
         let mut short: SmallVec<[u32; 4]> = SmallVec::new();
-        let mut granted: SmallVec<[Request; 4]> = SmallVec::new();
-        for r in &self.requests {
-            let CKind::Server(cfg) = &m.nodes[r.3 as usize].kind else { continue };
-            let mut ok = true;
-            for (p, units) in &cfg.needs {
-                let rt = &self.nodes[*p as usize];
-                if rt.tally + units > rt.target_open || short.contains(p) {
-                    ok = false;
-                    // Nothing is reserved for what the current shift cannot meet.
-                    if *units <= rt.target_open {
-                        short.push(*p);
-                    }
-                }
-            }
-            if ok {
-                for (p, units) in &cfg.needs {
-                    self.nodes[*p as usize].tally += units;
-                }
+        let mut granted: SmallVec<[(Request, Units); 4]> = SmallVec::new();
+        let mut pending = std::mem::take(&mut self.requests);
+        let mut listed = pending.iter().copied().peekable();
+        while let Some(r) = match (listed.peek(), heads.peek()) {
+            (Some(a), Some(b)) if b < a => heads.next(),
+            (None, _) => heads.next(),
+            _ => listed.next(),
+        } {
+            let needs = &m.nodes[r.3 as usize].needs;
+            let mut units = Units::new();
+            if self.choose(needs, &short, &mut units) {
                 // Units come from the open ones: the counter does not change.
-                granted.push(*r);
+                for (p, n) in &units {
+                    self.nodes[*p as usize].tally += n;
+                }
+                granted.push((r, units));
+                if matches!(m.nodes[r.3 as usize].kind, CKind::Seize) {
+                    // The entity goes on at once, which may change the rest.
+                    self.work.push_back(Work::Grant);
+                    break;
+                }
+                continue;
+            }
+            for n in needs {
+                let lacks = |p: &u32| {
+                    let rt = &self.nodes[*p as usize];
+                    rt.tally + n.units > rt.target_open || short.contains(p)
+                };
+                if n.options.iter().all(lacks) {
+                    // Nothing is reserved for what the current shift cannot meet.
+                    let kept = n.options.iter().copied().find(|p| n.units <= self.nodes[*p as usize].target_open);
+                    short.extend(kept.filter(|p| !short.contains(p)));
+                }
             }
         }
-        for r in granted {
-            self.requests.remove(&r);
+        drop(listed);
+        for (r, _) in &granted {
+            pending.remove(r);
+        }
+        self.requests = pending;
+        for (r, units) in granted {
             let (s, ch) = (r.3, r.4);
-            let CKind::Server(cfg) = &m.nodes[s as usize].kind else { continue };
+            if matches!(m.nodes[s as usize].kind, CKind::Seize) {
+                self.seize(s, ch, units);
+                continue;
+            }
             let ent = self.nodes[s as usize].channels[ch as usize].ent;
             let waited = self.now - self.ents[ent as usize].mark;
             self.ents[ent as usize].wait_time += waited;
-            for (p, units) in &cfg.needs {
-                self.add(*p, C::Waiting, -1);
-                self.add(*p, C::Busy, *units as i32);
+            self.count_request(s, -1);
+            for (p, n) in &units {
+                self.add(*p, C::Busy, *n as i32);
                 let a = &mut self.acc[*p as usize];
                 a.wait_sum += waited;
                 a.wait_count += 1;
                 a.served += 1;
             }
             let c = &mut self.nodes[s as usize].channels[ch as usize];
-            c.holds = true;
+            c.holds = units;
             if c.resume == Phase::Idle {
                 self.begin(s, ch);
             } else {
@@ -1235,18 +1540,8 @@ impl Engine {
     }
 
     fn release_resources(&mut self, s: u32, ch: u32) {
-        if !std::mem::replace(&mut self.nodes[s as usize].channels[ch as usize].holds, false) {
-            return;
-        }
-        let m = self.m.clone();
-        if let CKind::Server(cfg) = &m.nodes[s as usize].kind {
-            for (p, units) in &cfg.needs {
-                self.nodes[*p as usize].tally -= units;
-                self.add(*p, C::Busy, -(*units as i32));
-                self.sync_pool(*p);
-            }
-            self.work.push_back(Work::Grant);
-        }
+        let units = std::mem::take(&mut self.nodes[s as usize].channels[ch as usize].holds);
+        self.give_back(&units);
     }
 
     /// Starts setup or service for the entity seated in a channel.
@@ -1329,21 +1624,29 @@ impl Engine {
             // An entity that repeats at the same station keeps its channel.
             self.arrive(ent, s);
             self.ents[ent as usize].mark = self.now;
-            self.seat(s, ch, cfg);
-        } else if self.can_accept(t) {
+            self.seat(s, ch);
+        } else if self.accepts(ent, s, t) || self.back_to_itself(s, ch, t) {
             self.vacate(s, ch);
             self.deliver(ent, t);
         } else {
             // Blocking after service: the channel keeps the finished entity.
-            self.ents[ent as usize].mark = self.now;
             let c = &mut self.nodes[s as usize].channels[ch as usize];
             c.phase = Phase::Blocked;
             c.waits_for = t;
             self.reclass(s, ch);
-            self.add(t, C::BlockedOnMe, 1);
-            self.nodes[t as usize].waiters.push_back(Waiter { node: s, ch, ent, flexible: self.flexible });
-            self.suspect = true;
+            self.block(ent, s, ch, t);
         }
+    }
+
+    /// Whether an entity only waits for the channel that it is leaving.
+    fn back_to_itself(&mut self, s: u32, ch: u32, t: u32) -> bool {
+        if !self.m.passes_through(t) {
+            return false;
+        }
+        let ent = std::mem::replace(&mut self.nodes[s as usize].channels[ch as usize].ent, NONE);
+        let free = self.can_accept(t);
+        self.nodes[s as usize].channels[ch as usize].ent = ent;
+        free
     }
 
     /// Empties a channel and offers it to whoever is waiting.
@@ -1404,12 +1707,12 @@ impl Engine {
     fn schedule_shift(&mut self, node: u32) {
         let m = self.m.clone();
         let Capacity::Weekly(v) = &m.nodes[node as usize].capacity else { return };
-        let week_time = m.week_offset + self.now;
-        let first = slot(week_time);
-        if let Some(k) = (1..=SLOTS).find(|k| v[(first + k) % SLOTS] != v[first]) {
-            let hour = ((week_time + 1e-6) / HOUR).floor();
-            let at = (hour + k as f64) * HOUR - m.week_offset;
-            self.schedule((at - self.now).max(0.0), Ev::Shift { node });
+        let units = |k: usize| m.clock.units(v, m.clock.next_hour(self.now, k));
+        let first = units(0);
+        // Special days may change a constant profile: look again in a week.
+        let next = (1..=SLOTS).find(|k| units(*k) != first).or(m.clock.varies().then_some(SLOTS));
+        if let Some(k) = next {
+            self.schedule((m.clock.next_hour(self.now, k) - self.now).max(0.0), Ev::Shift { node });
         }
     }
 
@@ -1418,7 +1721,10 @@ impl Engine {
         self.nodes[node as usize].target_open = cap;
         let CKind::Server(cfg) = &m.nodes[node as usize].kind else {
             self.sync_pool(node);
-            self.work.push_back(Work::Grant);
+            if let CKind::Queue(_) = m.nodes[node as usize].kind {
+                self.work.push_back(Work::ReleaseQueue(node));
+            }
+            self.offer_units();
             return;
         };
         let n = self.nodes[node as usize].channels.len();
@@ -1435,7 +1741,7 @@ impl Engine {
                         c.on = true;
                         rt.open += 1;
                         self.add(node, C::Open, 1);
-                        self.reopen(node, ch as u32, cfg);
+                        self.reopen(node, ch as u32);
                     }
                 }
             }
@@ -1475,7 +1781,7 @@ impl Engine {
         let c = &mut self.nodes[s as usize].channels[ch as usize];
         if c.phase == Phase::WaitResource {
             self.cancel_request(s, ch);
-        } else if c.holds {
+        } else if !c.holds.is_empty() {
             c.resume = c.phase;
             self.pause(s, ch);
             self.release_resources(s, ch);
@@ -1488,14 +1794,10 @@ impl Engine {
     }
 
     fn cancel_request(&mut self, s: u32, ch: u32) {
-        let m = self.m.clone();
-        let CKind::Server(cfg) = &m.nodes[s as usize].kind else { return };
         let found = self.requests.iter().find(|r| r.3 == s && r.4 == ch).copied();
         if let Some(r) = found {
             self.requests.remove(&r);
-            for (p, _) in &cfg.needs {
-                self.add(*p, C::Waiting, -1);
-            }
+            self.count_request(s, -1);
             let ent = self.nodes[s as usize].channels[ch as usize].ent;
             let now = self.now;
             let e = &mut self.ents[ent as usize];
@@ -1506,7 +1808,7 @@ impl Engine {
     }
 
     /// Continues what a channel was doing before its shift ended.
-    fn reopen(&mut self, s: u32, ch: u32, cfg: &CServer) {
+    fn reopen(&mut self, s: u32, ch: u32) {
         let c = &mut self.nodes[s as usize].channels[ch as usize];
         if c.ent == NONE {
             self.settle_idle(s, ch);
@@ -1523,12 +1825,9 @@ impl Engine {
         e.mark = now;
         if c.phase == Phase::WaitResource {
             self.request(s, ch);
-        } else if !cfg.needs.is_empty() {
-            c.resume = c.phase;
-            c.phase = Phase::WaitResource;
-            self.request(s, ch);
         } else {
-            self.resume(s, ch);
+            let phase = c.phase;
+            self.proceed(s, ch, phase);
         }
     }
 
@@ -1572,7 +1871,7 @@ impl Channel {
             on: false,
             down: false,
             running: false,
-            holds: false,
+            holds: SmallVec::new(),
             gen: 0,
             class: NO_CLASS,
             last_category: NONE,

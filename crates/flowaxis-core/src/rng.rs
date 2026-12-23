@@ -32,6 +32,7 @@ pub enum Draw {
     Setup = 12,
     Patience = 13,
     Route = 14,
+    Assign = 15,
 }
 
 fn mix(mut z: u64) -> u64 {
@@ -49,6 +50,11 @@ pub fn hash_id(id: &str) -> u64 {
 /// Identity of an entity for random draws: source and arrival number.
 pub fn entity_key(master: u64, replica: u32, source_key: u64, arrival: u32) -> u64 {
     mix(mix(mix(master ^ 0x51_7cc1_b727_220a) ^ u64::from(replica)).wrapping_add(source_key)).wrapping_add(u64::from(arrival))
+}
+
+/// Identity of the `k`-th entity made from another one at a node.
+pub fn derived_key(parent: u64, node_key: u64, visit: u32, k: u32) -> u64 {
+    mix(mix(parent.wrapping_add(1) ^ node_key).wrapping_add(u64::from(visit) << 32 | u64::from(k)))
 }
 
 #[derive(Clone, Debug)]

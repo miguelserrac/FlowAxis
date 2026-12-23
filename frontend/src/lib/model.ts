@@ -8,20 +8,26 @@ import type {
   Graph,
   Node,
   NodeKind,
+  NodeOf,
   NodeType,
+  ResourceNeed,
   Scenario,
   Schedule,
 } from "./types";
 
 export const HOUR = 3600;
-export const NODE_TYPES: NodeType[] = ["source", "queue", "server", "router", "resource_pool", "sink"];
 /** Categories of the palette. */
 export const NODE_GROUPS = [
-  { id: "flow", types: ["source", "sink", "router"] },
-  { id: "waiting", types: ["queue"] },
-  { id: "work", types: ["server"] },
-  { id: "resources", types: ["resource_pool"] },
+  { id: "flow", types: ["source", "sink", "router", "gate"] },
+  { id: "work", types: ["queue", "server", "delay"] },
+  { id: "resources", types: ["resource_pool", "seize", "release"] },
+  { id: "units", types: ["assign", "batch", "separate", "assembly"] },
 ] as const satisfies readonly { id: string; types: readonly NodeType[] }[];
+export const NODE_TYPES: NodeType[] = NODE_GROUPS.flatMap((g) => [...g.types]);
+/** Blocks where entities wait and that are not stations. */
+export const HOLDS: ReadonlySet<NodeType> = new Set<NodeType>(["queue", "seize", "batch", "assembly", "gate"]);
+/** Blocks with units that can be busy. */
+export const hasUnits = (n: Node): n is NodeOf<"server"> | NodeOf<"resource_pool"> => n.type === "server" || n.type === "resource_pool";
 export const DISTRIBUTIONS: DistributionType[] = [
   "deterministic",
   "exponential",
@@ -61,6 +67,22 @@ export function defaultKind(type: NodeType): NodeKind {
       return { type, config: { capacity: 2 } };
     case "sink":
       return { type, config: { counts_as_completed: true } };
+    case "delay":
+      return { type, config: { duration: { type: "deterministic", value: 600 } } };
+    case "seize":
+      return { type, config: { resources: [], priority: 0 } };
+    case "release":
+      return { type, config: { pools: [] } };
+    case "assign":
+      return { type, config: { operations: [{ target: "priority", op: "set", value: 1 }] } };
+    case "batch":
+      return { type, config: { size: 5, by_category: false } };
+    case "separate":
+      return { type, config: { mode: "split", copies: 1 } };
+    case "assembly":
+      return { type, config: { pieces: [], same_origin: false } };
+    case "gate":
+      return { type, config: {} };
   }
 }
 
@@ -82,17 +104,35 @@ const PREFIX: Record<NodeType, string> = {
   router: "router",
   resource_pool: "pool",
   sink: "sink",
+  delay: "delay",
+  seize: "seize",
+  release: "release",
+  assign: "assign",
+  batch: "batch",
+  separate: "separate",
+  assembly: "assembly",
+  gate: "gate",
 };
 export function createNode(g: Graph, type: NodeType, name: string, x: number, y: number): Node {
+  const kind = defaultKind(type);
+  // The only resource there is needs no choosing.
+  const pools = g.nodes.filter((n) => n.type === "resource_pool");
+  if (kind.type === "seize" && pools.length === 1) kind.config.resources = [{ pool_id: pools[0].id, units: 1 }];
   return {
     id: freshId(PREFIX[type], g.nodes.map((n) => n.id)),
     name: freshName(name, g.nodes.map((n) => n.name)),
     x,
     y,
     cost: NO_COST,
-    ...defaultKind(type),
+    ...kind,
   };
 }
+
+/** Shared resources that a node takes. */
+export const needsOf = (n: Node): ResourceNeed[] => (n.type === "server" ? (n.config.resources ?? []) : n.type === "seize" ? n.config.resources : []);
+export const poolsOf = (r: ResourceNeed): string[] => [r.pool_id, ...(r.alternatives ?? [])];
+/** Nodes that take units of a pool. */
+export const usersOfPool = (g: Graph, id: string) => g.nodes.filter((n) => needsOf(n).some((r) => poolsOf(r).includes(id)));
 
 export const hasOutput = (n: Node) => n.type !== "sink" && n.type !== "resource_pool";
 export const hasInput = (n: Node) => n.type !== "source" && n.type !== "resource_pool";
@@ -122,6 +162,31 @@ export function removeItems(g: Graph, nodes: string[], edges: string[]): Graph {
   };
 }
 
+/** Points the references of a copy to the blocks copied with it. */
+function relink(n: Node, map: Map<string, string>): Node {
+  const to = (id: string) => map.get(id) ?? id;
+  const needs = (list: ResourceNeed[]) => list.map((r) => ({ ...r, pool_id: to(r.pool_id), ...(r.alternatives && { alternatives: r.alternatives.map(to) }) }));
+  switch (n.type) {
+    case "server":
+      return n.config.resources ? { ...n, config: { ...n.config, resources: needs(n.config.resources) } } : n;
+    case "seize":
+      return { ...n, config: { ...n.config, resources: needs(n.config.resources) } };
+    case "release":
+      return { ...n, config: { pools: n.config.pools.map(to) } };
+    case "assembly": {
+      const { pieces, main_input } = n.config;
+      return { ...n, config: { ...n.config, pieces: pieces.map((p) => ({ ...p, from: to(p.from) })), ...(main_input !== undefined && { main_input: to(main_input) }) } };
+    }
+    case "queue": {
+      const { divert_to, reneging } = n.config;
+      const patience = reneging?.divert_to !== undefined ? { ...reneging, divert_to: to(reneging.divert_to) } : reneging;
+      return { ...n, config: { ...n.config, ...(divert_to !== undefined && { divert_to: to(divert_to) }), ...(patience && { reneging: patience }) } };
+    }
+    default:
+      return n;
+  }
+}
+
 export function duplicate(g: Graph, ids: string[]): { graph: Graph; created: string[] } {
   const map = new Map<string, string>();
   const nodes = [...g.nodes];
@@ -138,20 +203,50 @@ export function duplicate(g: Graph, ids: string[]): { graph: Graph; created: str
     map.set(id, copy.id);
     nodes.push(copy);
   }
+  const own = new Set(map.values());
+  const relinked = nodes.map((n) => (own.has(n.id) ? relink(n, map) : n));
   const edges = [...g.edges];
   for (const e of g.edges) {
     const from = map.get(e.from);
     const to = map.get(e.to);
     if (from && to) edges.push({ ...structuredClone(e), id: freshId("edge", edges.map((x) => x.id)), from, to });
   }
-  return { graph: { ...g, nodes, edges }, created: [...map.values()] };
+  return { graph: { ...g, nodes: relinked, edges }, created: [...map.values()] };
 }
 
 /** Drops references to nodes and schedules that no longer exist. */
 export function pruneGraph(g: Graph): Graph {
   const ids = new Map(g.nodes.map((n) => [n.id, n.type]));
   const schedules = new Set(g.schedules.map((s) => s.id));
+  const isPool = (id: string) => ids.get(id) === "resource_pool";
+  /** The first alternative replaces a pool that is gone. */
+  const kept = (needs: ResourceNeed[]): ResourceNeed[] =>
+    needs.every((r) => poolsOf(r).every(isPool))
+      ? needs
+      : needs.flatMap((r) => {
+          const [pool_id, ...alternatives] = poolsOf(r).filter(isPool);
+          return pool_id === undefined ? [] : [{ pool_id, units: r.units, ...(alternatives.length ? { alternatives } : {}) }];
+        });
   const nodes = g.nodes.map((n): Node => {
+    if (n.type === "seize") {
+      const resources = kept(n.config.resources);
+      return resources === n.config.resources ? n : { ...n, config: { ...n.config, resources } };
+    }
+    if (n.type === "release") {
+      const pools = n.config.pools.filter(isPool);
+      return pools.length === n.config.pools.length ? n : { ...n, config: { pools } };
+    }
+    if (n.type === "assembly") {
+      const inputs = new Set(g.edges.filter((e) => e.to === n.id).map((e) => e.from));
+      const c = n.config;
+      const pieces = c.pieces.filter((p) => inputs.has(p.from));
+      const lost = c.main_input !== undefined && !inputs.has(c.main_input);
+      if (pieces.length === c.pieces.length && !lost) return n;
+      const config = { ...c, pieces };
+      if (lost) delete config.main_input;
+      return { ...n, config };
+    }
+    if (n.type === "gate" && n.config.schedule_id !== undefined && !schedules.has(n.config.schedule_id)) return { ...n, config: {} };
     if (n.type === "queue") {
       const c = n.config;
       const lost = (id?: string) => id !== undefined && !ids.has(id);
@@ -164,16 +259,17 @@ export function pruneGraph(g: Graph): Graph {
     if (n.type === "server") {
       const c = n.config;
       const lostSchedule = c.schedule_id !== undefined && !schedules.has(c.schedule_id);
-      const kept = c.resources?.filter((r) => ids.get(r.pool_id) === "resource_pool");
-      if (!lostSchedule && kept?.length === c.resources?.length) return n;
-      const config = { ...c, resources: kept };
+      const resources = c.resources && kept(c.resources);
+      if (!lostSchedule && resources === c.resources) return n;
+      const config = { ...c, resources };
       if (lostSchedule) delete config.schedule_id;
       return { ...n, config };
     }
     if (n.type === "resource_pool" && n.config.schedule_id !== undefined && !schedules.has(n.config.schedule_id)) {
       return { ...n, config: { capacity: n.config.capacity } };
     }
-    if (n.type === "source" && n.config.arrivals.type === "nhpp" && !schedules.has(n.config.arrivals.schedule_id)) {
+    const own = scheduleOf(n);
+    if (n.type === "source" && own !== undefined && !schedules.has(own)) {
       return { ...n, config: { ...n.config, arrivals: { type: "poisson", rate_per_hour: 12 } } };
     }
     return n;
@@ -184,8 +280,8 @@ export function pruneGraph(g: Graph): Graph {
 /** Nodes that use a weekly schedule. */
 export const usersOf = (g: Graph, scheduleId: string) => g.nodes.filter((n) => scheduleOf(n) === scheduleId);
 export function scheduleOf(n: Node): string | undefined {
-  if (n.type === "source") return n.config.arrivals.type === "nhpp" ? n.config.arrivals.schedule_id : undefined;
-  if (n.type === "server" || n.type === "resource_pool") return n.config.schedule_id;
+  if (n.type === "source") return "schedule_id" in n.config.arrivals ? n.config.arrivals.schedule_id : undefined;
+  if (hasUnits(n) || n.type === "gate") return n.config.schedule_id;
   return undefined;
 }
 export function createSchedule(g: Graph, kind: Schedule["kind"], name: string): Schedule {
@@ -203,7 +299,7 @@ export function createSchedule(g: Graph, kind: Schedule["kind"], name: string): 
 
 /** Largest number of channels or units the node can offer. */
 export function capacityOf(sc: Scenario, n: Node): number | null {
-  if (n.type !== "server" && n.type !== "resource_pool") return null;
+  if (!hasUnits(n)) return null;
   const id = n.config.schedule_id;
   const s = id ? sc.schedules.find((x) => x.id === id) : undefined;
   return s ? Math.max(0, ...s.values) : n.config.capacity;
@@ -211,13 +307,22 @@ export function capacityOf(sc: Scenario, n: Node): number | null {
 
 export function categoriesOf(g: Graph): string[] {
   const out = new Set<string>();
-  for (const n of g.nodes) if (n.type === "source") for (const c of n.config.classes) out.add(c.category);
+  for (const n of g.nodes) {
+    if (n.type === "source") {
+      for (const c of n.config.classes) out.add(c.category);
+      if (n.config.arrivals.type === "trace") for (const c of n.config.arrivals.categories ?? []) out.add(c);
+    }
+    if (n.type === "assign") for (const o of n.config.operations) if (o.target === "category" && typeof o.value === "string") out.add(o.value);
+    if (n.type === "batch" && n.config.category) out.add(n.config.category);
+  }
   return [...out];
 }
 export function attributesOf(g: Graph): string[] {
   const out = new Set<string>(["category", "priority"]);
-  for (const n of g.nodes)
+  for (const n of g.nodes) {
     if (n.type === "source") for (const c of n.config.classes) for (const k of Object.keys(c.attributes ?? {})) out.add(k);
+    if (n.type === "assign") for (const o of n.config.operations) out.add(o.target);
+  }
   return [...out];
 }
 

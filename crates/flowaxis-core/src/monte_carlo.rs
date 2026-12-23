@@ -266,6 +266,7 @@ pub(crate) fn node_cost(kind: &CKind, c: &CostConfig, a: &NodeAcc, hours: f64) -
         }
         _ => c.fixed_per_hour * hours,
     };
+    let operating = operating + c.per_use * a.served as f64;
     let holding = c.holding_per_hour * h(C::Wip);
     let penalty = c.abandon_penalty * a.lost as f64 + c.sla_penalty * a.sla_late as f64;
     [operating, holding, penalty, c.revenue_per_entity * a.completed as f64]

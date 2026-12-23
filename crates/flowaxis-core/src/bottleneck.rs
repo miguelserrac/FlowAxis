@@ -77,7 +77,12 @@ pub fn diagnose(sc: &Scenario, m: &CompiledModel, stats: &[NodeStats]) -> Vec<Bo
             blocking[i] += s.blocking_upstream;
             continue;
         }
-        let drains: Vec<usize> = station_targets(m, sc, i as u32);
+        // The requests of a `seize` are already counted by its pools, and what
+        // waits for company or for a gate to open is nobody's bottleneck.
+        if !matches!(sc.nodes[i].kind, NodeKind::Queue(_) | NodeKind::Source(_)) {
+            continue;
+        }
+        let drains: Vec<usize> = drains(m, sc, i as u32);
         let total: f64 = drains.iter().map(|d| stats[*d].served_per_hour.mean).sum();
         for d in &drains {
             let f = if total > 0.0 { stats[*d].served_per_hour.mean / total } else { 1.0 / drains.len() as f64 };
@@ -86,7 +91,8 @@ pub fn diagnose(sc: &Scenario, m: &CompiledModel, stats: &[NodeStats]) -> Vec<Bo
             blocking[*d] += f * s.blocking_upstream;
         }
     }
-    let total_waiting: f64 = stats.iter().map(|s| s.waiting.mean).sum::<f64>() + stats.iter().map(|s| s.blocking_upstream).sum::<f64>();
+    let own = |i: &usize| !matches!(sc.nodes[*i].kind, NodeKind::Seize(_));
+    let total_waiting: f64 = (0..n).filter(own).map(|i| stats[i].waiting.mean).sum::<f64>() + stats.iter().map(|s| s.blocking_upstream).sum::<f64>();
 
     // Stations that are blocked or starved pass on the matching fraction of
     // their symptoms to the node that causes them, along the whole chain.
@@ -98,14 +104,15 @@ pub fn diagnose(sc: &Scenario, m: &CompiledModel, stats: &[NodeStats]) -> Vec<Bo
                 let pool = cfg
                     .resources
                     .iter()
-                    .filter_map(|r| sc.nodes.iter().position(|x| x.id == r.pool_id))
+                    .flat_map(|r| r.options())
+                    .filter_map(|p| sc.nodes.iter().position(|x| x.id == *p))
                     .max_by(|a, b| stats[*a].utilization.mean.total_cmp(&stats[*b].utilization.mean))?;
                 Some((RootCause::SharedResourceStarvation, pool, s.starved_share / s.occupancy.mean))
             } else if s.blocked_share >= EXTERNAL_SHARE {
                 let next = m
                     .reachable_targets(i as u32)
                     .into_iter()
-                    .flat_map(|t| if is_server(t as usize) { vec![t as usize] } else { station_targets(m, sc, t) })
+                    .flat_map(|t| if is_server(t as usize) { vec![t as usize] } else { drains(m, sc, t) })
                     .filter(|t| *t != i)
                     .max_by(|a, b| blocking[*a].total_cmp(&blocking[*b]))?;
                 Some((RootCause::DownstreamBlocking, next, s.blocked_share / s.occupancy.mean))
@@ -184,11 +191,27 @@ pub fn diagnose(sc: &Scenario, m: &CompiledModel, stats: &[NodeStats]) -> Vec<Bo
     out
 }
 
-/// Stations that directly drain a node, looking through routers.
-fn station_targets(m: &CompiledModel, sc: &Scenario, node: u32) -> Vec<usize> {
-    m.reachable_targets(node)
-        .into_iter()
-        .map(|t| t as usize)
-        .filter(|t| matches!(sc.nodes[*t].kind, NodeKind::Server(_)))
-        .collect()
+/// What makes the entities of a node wait: the stations after it and the pools
+/// that they need to go on, looking through blocks that take no time.
+fn drains(m: &CompiledModel, sc: &Scenario, node: u32) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    let mut seen = vec![node];
+    let mut stack = vec![node];
+    while let Some(i) = stack.pop() {
+        for t in m.reachable_targets(i) {
+            if seen.contains(&t) {
+                continue;
+            }
+            seen.push(t);
+            match &sc.nodes[t as usize].kind {
+                NodeKind::Server(_) => out.push(t as usize),
+                NodeKind::Seize(_) => out.extend(m.nodes[t as usize].needs.iter().flat_map(|n| &n.options).map(|p| *p as usize)),
+                _ if m.passes_through(t) => stack.push(t),
+                _ => {}
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }

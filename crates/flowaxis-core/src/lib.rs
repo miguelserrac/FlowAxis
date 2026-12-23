@@ -6,6 +6,7 @@
 //! dependency on the user interface or the network.
 
 pub mod bottleneck;
+pub mod calendar;
 pub mod compare;
 pub mod compile;
 pub mod diagram;

@@ -8,6 +8,8 @@ impl Engine {
     #[doc(hidden)]
     pub fn audit(&self) -> Result<(), String> {
         let mut inside = 0;
+        // Entities travelling inside others.
+        let packed: usize = self.ents.iter().filter_map(|(_, e)| e.extra.as_ref()).map(|x| x.members.len()).sum();
         let mut held = vec![0u32; self.nodes.len()];
         let mut asked = vec![0u32; self.nodes.len()];
         let mut outside = vec![0u32; self.nodes.len()];
@@ -23,6 +25,7 @@ impl Engine {
             expect("holders blocked", a.get(C::BlockedOnMe), rt.waiters.len() as u32)?;
             match &self.m.nodes[i].kind {
                 CKind::Queue(q) => {
+                    expect("held outside", outside[i], 0)?;
                     inside += rt.queue.len();
                     expect("queue length", a.get(C::Waiting), rt.queue.len() as u32)?;
                     expect("queue content", a.get(C::Wip), rt.queue.len() as u32)?;
@@ -30,11 +33,16 @@ impl Engine {
                         return Err(format!("node {i}: over capacity"));
                     }
                 }
-                CKind::Server(cfg) => {
+                CKind::Server(_) => {
                     let count = |f: &dyn Fn(&Channel) -> bool| rt.channels.iter().filter(|c| f(c)).count() as u32;
                     let seated = count(&|c| c.ent != NONE);
-                    inside += seated as usize;
-                    expect("seated entities", a.get(C::Wip), seated)?;
+                    let paused = rt.queue.len() as u32;
+                    inside += (seated + paused) as usize;
+                    expect("seated entities", a.get(C::Wip), seated + paused)?;
+                    expect("interrupted entities", a.get(C::Waiting), paused)?;
+                    if paused > 0 && rt.channels.iter().any(Channel::free) {
+                        return Err(format!("node {i}: an interrupted service waits although there is room"));
+                    }
                     expect("open channels", a.get(C::Open), count(&|c| c.on))?;
                     expect("open tally", rt.open, count(&|c| c.on))?;
                     expect("busy", a.get(C::Busy), count(&|c| c.on && !c.down && c.phase == Phase::Service))?;
@@ -49,9 +57,11 @@ impl Engine {
                         }
                         let pending = c.on && c.phase == Phase::WaitResource;
                         waiting_resources += usize::from(pending);
-                        for (p, units) in &cfg.needs {
-                            held[*p as usize] += if c.holds { *units } else { 0 };
-                            asked[*p as usize] += u32::from(pending);
+                        for (p, units) in &c.holds {
+                            held[*p as usize] += units;
+                        }
+                        for n in self.m.nodes[i].needs.iter().filter(|_| pending) {
+                            asked[n.options[0] as usize] += 1;
                         }
                     }
                 }
@@ -59,8 +69,28 @@ impl Engine {
                     inside += outside[i] as usize;
                     expect("held outside", a.get(C::Waiting), outside[i])?;
                 }
-                _ => {}
+                CKind::Delay { .. } => {
+                    inside += rt.queue.len() + outside[i] as usize;
+                    expect("delayed entities", a.get(C::Busy), rt.queue.len() as u32)?;
+                    expect("held after the delay", a.get(C::Waiting), outside[i])?;
+                    expect("delay content", a.get(C::Wip), rt.queue.len() as u32 + outside[i])?;
+                }
+                CKind::Router { .. } | CKind::Pool => {}
+                k => {
+                    let here = rt.queue.len() as u32 + outside[i];
+                    inside += here as usize;
+                    expect("waiting entities", a.get(C::Waiting), here)?;
+                    expect("content", a.get(C::Wip), here)?;
+                    if matches!(k, CKind::Seize) {
+                        for n in &self.m.nodes[i].needs {
+                            asked[n.options[0] as usize] += rt.queue.len() as u32;
+                        }
+                    }
+                }
             }
+        }
+        for (p, units) in self.ents.iter().filter_map(|(_, e)| e.extra.as_ref()).flat_map(|x| &x.held) {
+            held[*p as usize] += units;
         }
         for (i, rt) in self.nodes.iter().enumerate().filter(|(i, _)| matches!(self.m.nodes[*i].kind, CKind::Pool)) {
             let a = &self.acc[i];
@@ -70,8 +100,8 @@ impl Engine {
                 return Err(format!("pool {i} at {}: {state:?} instead of {wanted:?}", self.now));
             }
         }
-        if waiting_resources != self.requests.len() || inside != self.ents.len() {
-            return Err(format!("{waiting_resources} requests of {}, {inside} entities of {}", self.requests.len(), self.ents.len()));
+        if waiting_resources != self.requests.len() || inside + packed != self.ents.len() {
+            return Err(format!("{waiting_resources} requests of {}, {inside} + {packed} entities of {}", self.requests.len(), self.ents.len()));
         }
         self.audit_progress()
     }
@@ -84,17 +114,22 @@ impl Engine {
             }
             let Some((_, head)) = rt.queue.first() else { continue };
             let e = &self.ents[*head as usize];
+            let queue = matches!(&self.m.nodes[i].kind, CKind::Queue(q) if !q.gated || rt.target_open > 0);
+            if !queue {
+                continue;
+            }
             let out = self.m.out(i as u32);
             let next = if e.route_pos != NONE { e.route_pos } else if out.len() == 1 { self.m.edges[out[0] as usize].to } else { NONE };
-            if next != NONE && !matches!(self.m.nodes[next as usize].kind, CKind::Router { .. }) && next != i as u32 && self.can_accept(next) {
+            if next != NONE && !matches!(self.m.nodes[next as usize].kind, CKind::Router { .. } | CKind::Seize) && next != i as u32 && self.can_accept(next) {
                 return Err(format!("node {i} at {}: the head of the queue could move to {next}", self.now));
             }
         }
         Ok(())
     }
 
-    /// Entities that hold a channel after finishing, with the instant at which
-    /// they started to wait.
+    /// Entities that keep a channel after finishing, or resources while they
+    /// wait for room or for more resources, with the instant at which they
+    /// started to wait.
     #[doc(hidden)]
     pub fn blocked_since(&self) -> Vec<(u32, u32, f64)> {
         let mut out = Vec::new();
@@ -102,6 +137,11 @@ impl Engine {
             for c in rt.channels.iter().filter(|c| c.phase == Phase::Blocked) {
                 let e = &self.ents[c.ent as usize];
                 out.push((i as u32, e.id, e.mark));
+            }
+            let asking = rt.queue.iter().map(|q| q.1).filter(|_| matches!(self.m.nodes[i].kind, CKind::Seize));
+            for ent in rt.waiters.iter().filter(|w| w.ch == NONE).map(|w| w.ent).chain(asking).filter(|e| self.holds(*e)) {
+                let e = &self.ents[ent as usize];
+                out.push((e.last_node, e.id, e.mark));
             }
         }
         out

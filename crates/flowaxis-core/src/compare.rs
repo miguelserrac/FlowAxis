@@ -120,6 +120,11 @@ fn flatten(v: &Value, path: String, out: &mut BTreeMap<String, String>) {
     let join = |k: &str| if path.is_empty() { k.to_string() } else { format!("{path}.{k}") };
     match v {
         Value::Object(m) => m.iter().for_each(|(k, x)| flatten(x, join(k), out)),
+        // Long lists of data are only summarised.
+        Value::Array(a) if a.len() > 24 => {
+            let hash = crate::rng::hash_id(&v.to_string()) & 0xFFFF;
+            out.insert(path, format!("{} [{} … {}] #{hash:04x}", a.len(), a[0], a[a.len() - 1]));
+        }
         Value::Array(a) => a.iter().enumerate().for_each(|(i, x)| flatten(x, join(&(i + 1).to_string()), out)),
         Value::Null => {}
         Value::String(s) => {

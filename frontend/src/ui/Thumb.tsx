@@ -1,8 +1,8 @@
 import type { Thumbnail } from "../lib/types";
-import { SIZES } from "../studio/geometry";
+import { SIZE } from "../studio/geometry";
 import { Icon } from "./icons";
 
-const [W, H] = SIZES.queue;
+const [W, H] = SIZE;
 
 /** Miniature of a diagram, drawn from the position of its blocks. */
 export function Thumb({ thumb, height = 74 }: { thumb: Thumbnail; height?: number }) {

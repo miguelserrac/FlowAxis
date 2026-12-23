@@ -7,7 +7,7 @@ use flowaxis_core::optimize::Variable;
 use flowaxis_core::templates::{build, Lang, Template};
 use flowaxis_core::*;
 
-const ALL: [Template; 4] = [Template::Clinic, Template::Supermarket, Template::Factory, Template::Warehouse];
+const ALL: [Template; 8] = Template::ALL;
 
 fn bits(r: &MonteCarloResult) -> String {
     let mut r = r.clone();
@@ -192,7 +192,7 @@ fn shifts_change_the_open_capacity() {
 #[test]
 fn preemption_returns_shared_resources() {
     let mut a = server(1, fixed(4.0 * HOUR));
-    a.resources = vec![ResourceNeed { pool_id: "p".into(), units: 1 }];
+    a.resources = vec![ResourceNeed { pool_id: "p".into(), units: 1, alternatives: vec![] }];
     let mut b = a.clone();
     a.schedule_id = Some("s".into());
     a.shift_policy = ShiftPolicy::PreemptResume;
@@ -223,7 +223,7 @@ fn preemption_returns_shared_resources() {
 fn shared_pool_limits_both_stations() {
     let mk = |units| {
         let mut srv = server(4, fixed(60.0));
-        srv.resources = vec![ResourceNeed { pool_id: "p".into(), units: 1 }];
+        srv.resources = vec![ResourceNeed { pool_id: "p".into(), units: 1, alternatives: vec![] }];
         let (a, b) = (srv.clone(), srv);
         scenario(
             vec![
@@ -252,9 +252,9 @@ fn shared_pool_limits_both_stations() {
 #[test]
 fn multi_unit_requests_are_not_starved() {
     let mut big = server(1, fixed(60.0));
-    big.resources = vec![ResourceNeed { pool_id: "p".into(), units: 3 }];
+    big.resources = vec![ResourceNeed { pool_id: "p".into(), units: 3, alternatives: vec![] }];
     let mut small = server(3, fixed(60.0));
-    small.resources = vec![ResourceNeed { pool_id: "p".into(), units: 1 }];
+    small.resources = vec![ResourceNeed { pool_id: "p".into(), units: 1, alternatives: vec![] }];
     let s = scenario(
         vec![
             node("s1", NodeKind::Source(poisson(6.0))),

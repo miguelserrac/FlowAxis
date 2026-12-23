@@ -199,7 +199,7 @@ impl LiveSim {
             nodes.push(NodeFrame {
                 q: a.get(C::Waiting),
                 b: match n.kind {
-                    CKind::Pool => a.get(C::Busy),
+                    CKind::Pool | CKind::Delay { .. } => a.get(C::Busy),
                     CKind::Server(_) => a.get(C::Wip),
                     _ => 0,
                 },

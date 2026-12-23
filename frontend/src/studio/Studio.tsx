@@ -2,14 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as
 import { useT, type Key } from "../lib/i18n";
 import { formatter, useFormat } from "../lib/format";
 import { live, repaint, useHud } from "../lib/live";
-import { connect, createNode } from "../lib/model";
+import { connect, createNode, hasUnits, NODE_TYPES } from "../lib/model";
 import { edit, redo, remoteTouch, select, store, undo, useApp, useScenario } from "../lib/store";
 import type { Edge, Issue, Node, NodeType, Scenario } from "../lib/types";
 import { SERIES } from "../charts/plot";
 import { Button, cx, isTyping, Menu, type MenuEntry } from "../ui/controls";
 import { arrange, canPaste, clonePlusOne, duplicateSelection, fit, move, paste, removeSelection, zoomBy } from "./actions";
 import { animateCamera, camera, fitTo, toWorld, zoomAt } from "./camera";
-import { bounds, dropTarget, hitTest, overlaps, rectOf, SIZES, snap, type Point } from "./geometry";
+import { bounds, dropTarget, hitTest, overlaps, rectOf, SIZE, snap, type Point } from "./geometry";
 import { conditionText, nodeSubtitle } from "./labels";
 import { palettePick } from "./palette";
 import { draw, readPalette, type Scene } from "./render";
@@ -125,7 +125,7 @@ export function Studio() {
 
   const add = useCallback(
     (type: NodeType, at: Point) => {
-      const [w, h] = SIZES[type];
+      const [w, h] = SIZE;
       let id = "";
       edit((g) => {
         const n = createNode(g, type, t(`node.${type}`), snap(at.x - w / 2), snap(at.y - h / 2));
@@ -196,7 +196,7 @@ export function Studio() {
       if (!s) return;
       const p = local(e);
       const over = p.x >= 0 && p.y >= 0 && p.x <= camera.width && p.y <= camera.height;
-      const [w, h] = SIZES[type];
+      const [w, h] = SIZE;
       const at = toWorld(p);
       s.ghost = over ? { rect: { x: snap(at.x - w / 2), y: snap(at.y - h / 2), w, h }, label: t(`node.${type}`) } : null;
       repaint.request();
@@ -212,7 +212,7 @@ export function Studio() {
       // Without dragging, the block goes to a free spot near the center.
       const sc = scene.current?.scenario;
       const c = toWorld({ x: camera.width / 2, y: camera.height / 2 });
-      const [w, h] = SIZES[type];
+      const [w, h] = SIZE;
       let y = c.y;
       const busy = () => sc?.nodes.some((n) => overlaps(rectOf(n), { x: c.x - w / 2 - 10, y: y - h / 2 - 10, w: w + 20, h: h + 20 }));
       for (let i = 0; i < 40 && busy(); i++) y += 30;
@@ -341,7 +341,7 @@ export function Studio() {
         { label: t("menu.properties"), icon: "edit", run: () => store.set({ rightOpen: true }) },
         { label: t("menu.duplicate"), icon: "copy", shortcut: "Ctrl+D", run: duplicateSelection },
       );
-      if (n?.type === "server" || n?.type === "resource_pool")
+      if (n && hasUnits(n))
         items.push({ label: t("action.clone_plus_one"), icon: "clone", run: () => void clonePlusOne(sc, n.id, t("bottleneck.variant", { name: n.name })) });
       items.push("separator", { label: t("action.delete"), icon: "trash", shortcut: "Del", danger: true, run: removeSelection });
     } else if (hit?.type === "edge") {
@@ -352,7 +352,7 @@ export function Studio() {
         { label: t("action.delete"), icon: "trash", shortcut: "Del", danger: true, run: removeSelection },
       );
     } else {
-      for (const type of ["source", "queue", "server", "router", "resource_pool", "sink"] as const)
+      for (const type of NODE_TYPES)
         items.push({ label: t("menu.add", { type: t(`node.${type}`) }), icon: type, run: () => add(type, w) });
       items.push(
         "separator",
@@ -420,6 +420,8 @@ function edgeLabel(e: Edge, from: Node | undefined, sc: Scenario | null): string
   if (from.type === "router" && from.config.rule === "overflow") return `${out.indexOf(e) + 1}`;
   if (from.type === "router" && from.config.rule !== "probabilistic") return "";
   if (out.length < 2) return "";
+  // The original and each copy follow a different output.
+  if (from.type === "separate" && from.config.mode === "duplicate") return `${out.indexOf(e) + 1}`;
   const total = out.reduce((a, x) => a + x.weight, 0);
   const f = formatter();
   return `${f.plain(total > 0 ? (e.weight / total) * 100 : 0, 1)}${f.percent}`;

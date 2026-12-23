@@ -2,7 +2,7 @@
 // from plain objects; nothing here triggers a React render.
 
 import { live } from "../lib/live";
-import { capacityOf, hasInput, hasOutput } from "../lib/model";
+import { capacityOf, hasInput, hasOutput, hasUnits, HOLDS, needsOf, poolsOf } from "../lib/model";
 import type { Edge, Issue, Node, NodeFrame, Scenario } from "../lib/types";
 import { iconPath, type IconName } from "../ui/icons";
 import { camera } from "./camera";
@@ -200,8 +200,8 @@ function twoLines(c: CanvasRenderingContext2D, text: string, w: number): [string
 }
 /** Occupied share of a queue; unlimited queues saturate progressively. */
 const queueFill = (n: Node, f: NodeFrame | null) => {
-  if (!f || n.type !== "queue") return 0;
-  const cap = n.config.capacity;
+  if (!f || !HOLDS.has(n.type)) return 0;
+  const cap = n.type === "queue" ? n.config.capacity : n.type === "batch" && !n.config.by_category ? n.config.size : undefined;
   return cap ? Math.min(1, f.q / cap) : f.q / (f.q + 6);
 };
 function loadBar(c: CanvasRenderingContext2D, p: Palette, r: Rect, share: number) {
@@ -218,7 +218,7 @@ function drawNode(c: CanvasRenderingContext2D, s: Scene, sc: Scenario, n: Node, 
   const p = s.palette;
   const at = live.nodeAt.get(n.id);
   const f = live.index?.scenario_id === sc.id && at !== undefined ? (live.frame?.nodes[at] ?? null) : null;
-  const heat = f && (n.type === "server" || n.type === "queue" || n.type === "resource_pool") ? f.h : 0;
+  const heat = f && (hasUnits(n) || HOLDS.has(n.type)) ? f.h : 0;
   const selected = s.selectedNodes.has(n.id);
   const pulse = s.remote.nodes.has(n.id) ? Math.max(0, 1 - (now - s.remote.at) / PULSE_MS) : 0;
   const detail = camera.zoom >= 0.62;
@@ -269,11 +269,12 @@ function drawNode(c: CanvasRenderingContext2D, s: Scene, sc: Scenario, n: Node, 
     if (second) c.fillText(second, r.x + 9, r.y + 40);
     c.font = `600 15px ${p.mono}`;
     c.fillStyle = p.text2;
-    const station = n.type === "server" || n.type === "resource_pool";
-    const figure = station ? `${f?.b ?? 0}/${f?.o ?? capacityOf(sc, n) ?? 0}` : n.type === "queue" ? s.text.int(f?.q ?? 0) : n.type === "router" ? "" : s.text.int(f?.n ?? 0);
+    const station = hasUnits(n);
+    const waits = HOLDS.has(n.type);
+    const figure = station ? `${f?.b ?? 0}/${f?.o ?? capacityOf(sc, n) ?? 0}` : waits ? s.text.int(f?.q ?? 0) : n.type === "router" ? "" : s.text.int((n.type === "delay" ? f?.b : f?.n) ?? 0);
     c.fillText(figure, r.x + 9, r.y + 62);
     const after = r.x + 17 + (figure ? c.measureText(figure).width : 0);
-    if (station || n.type === "queue") {
+    if (station || waits) {
       const load = station ? Math.min(1, f?.u ?? 0) : queueFill(n, f);
       loadBar(c, p, { x: after, y: r.y + 53, w: r.x + r.w - 10 - after, h: 7 }, load);
     }
@@ -316,7 +317,7 @@ function drawNode(c: CanvasRenderingContext2D, s: Scene, sc: Scenario, n: Node, 
     c.textAlign = "right";
     c.font = `600 11px ${p.mono}`;
     const right = r.x + r.w - 10;
-    if (n.type === "server" || n.type === "resource_pool") {
+    if (hasUnits(n)) {
       const y = r.y + 41;
       const label = f ? `${f.b}/${f.o}` : `0/${capacityOf(sc, n) ?? 0}`;
       const extra = f && f.q > 0 ? `${s.text.int(f.q)} · ` : "";
@@ -330,15 +331,21 @@ function drawNode(c: CanvasRenderingContext2D, s: Scene, sc: Scenario, n: Node, 
       c.textAlign = "right";
       c.fillStyle = p.text2;
       c.fillText(`${Math.round(u * 100)}%`, right, r.y + 64);
-    } else if (n.type === "queue") {
+    } else if (HOLDS.has(n.type)) {
       c.fillStyle = p.text;
       const label = f ? s.text.int(f.q) : "0";
-      const cap = n.config.capacity;
+      const cap = n.type === "queue" ? n.config.capacity : n.type === "batch" && !n.config.by_category ? n.config.size : undefined;
       const text = cap !== undefined ? `${label}/${cap}` : label;
       c.fillText(text, right, r.y + 49);
       if (f) tokens(c, p, r, r.y + 41, f, right - 8 - c.measureText(text).width);
       loadBar(c, p, { x: r.x + 12, y: r.y + 59, w: r.w - 22, h: 4 }, queueFill(n, f));
-    } else if (n.type === "source" || n.type === "sink") {
+    } else if (n.type === "delay") {
+      // Everybody inside advances at the same time.
+      const label = s.text.int(f?.b ?? 0);
+      c.fillStyle = p.text;
+      c.fillText(label, right, r.y + 51);
+      if (f) tokens(c, p, r, r.y + 43, { ...f, q: f.b }, right - 8 - c.measureText(label).width);
+    } else if (n.type !== "router") {
       c.fillStyle = p.text2;
       c.fillText(f ? s.text.int(f.n) : "0", right, r.y + 51);
     }
@@ -396,15 +403,14 @@ export function draw(c: CanvasRenderingContext2D, s: Scene, dpr: number, now: nu
     }
   }
 
-  // Shared resources: dotted links to the stations that use them.
+  // Shared resources: dotted links to the blocks that take them.
   c.setLineDash([2, 4]);
   c.lineWidth = 1;
   c.strokeStyle = p.lineStrong;
   for (const n of sc.nodes) {
-    if (n.type !== "server") continue;
     const to = rects.get(n.id);
-    for (const need of n.config.resources ?? []) {
-      const from = rects.get(need.pool_id);
+    for (const id of needsOf(n).flatMap(poolsOf)) {
+      const from = rects.get(id);
       if (!from || !to) continue;
       const below = from.y > to.y;
       const a = { x: from.x + from.w / 2, y: below ? from.y : from.y + from.h };

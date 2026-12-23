@@ -122,7 +122,7 @@ async fn handshake_lists_every_tool_and_resource() {
         assert!(serde_json::from_str::<Value>(text).unwrap().is_object());
     }
     let schema = c.rpc("resources/read", json!({"uri": "flowaxis://schema/nodes"})).await.to_string();
-    for word in ["nhpp", "join_shortest_queue", "truncated_normal", "preempt_resume", "reneging", "mtbf"] {
+    for word in ["nhpp", "join_shortest_queue", "truncated_normal", "preempt_resume", "reneging", "mtbf", "seize", "alternatives", "assembly", "appointments", "priority_preemption", "max_wait_sec"] {
         assert!(schema.contains(word), "schema without {word}");
     }
 }
@@ -249,6 +249,54 @@ async fn scenarios_can_be_created_and_optimised() {
     assert_eq!((v["valid"].clone(), v["scenario_id"].clone()), (json!(true), id));
     let list = c.call("list_scenarios", json!({})).await;
     assert_eq!(list["scenarios"].as_array().unwrap().len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_block_can_be_created_and_edited() {
+    let c = Client::new().await;
+    let fixed = |sec: f64| json!({"type": "deterministic", "value": sec});
+    let node = |id: &str, kind: &str, config: Value| json!({"id": id, "name": id, "type": kind, "config": config});
+    let path = ["in", "count", "copy", "q", "bed", "care", "rest", "free", "join", "pack", "gate", "open", "out"];
+    let mut edges: Vec<Value> = path.windows(2).map(|w| json!({"id": "", "from": w[0], "to": w[1]})).collect();
+    edges.push(json!({"id": "", "from": "copy", "to": "papers"}));
+    edges.push(json!({"id": "", "from": "papers", "to": "join"}));
+    let spec = json!({
+        "name": "Todo",
+        "nodes": [
+            node("in", "source", json!({"arrivals": {"type": "appointments", "schedule_id": "agenda", "lateness_mean_sec": -120.0, "lateness_sd_sec": 300.0, "no_show_pct": 5.0}})),
+            node("count", "assign", json!({"operations": [{"target": "visits", "op": "add", "value": 1}]})),
+            node("copy", "separate", json!({"mode": "duplicate", "copies": 1})),
+            node("papers", "delay", json!({"duration": fixed(60.0)})),
+            node("q", "queue", json!({"discipline": "priority"})),
+            node("bed", "seize", json!({"resources": [{"pool_id": "beds-a", "units": 1, "alternatives": ["beds-b"]}]})),
+            node("care", "server", json!({"capacity": 3, "service": fixed(300.0), "priority_preemption": true})),
+            node("rest", "delay", json!({"duration": fixed(900.0)})),
+            node("free", "release", json!({})),
+            node("join", "assembly", json!({"same_origin": true})),
+            node("pack", "batch", json!({"size": 4, "max_wait_sec": 1800.0})),
+            node("gate", "gate", json!({"schedule_id": "doors"})),
+            node("open", "separate", json!({})),
+            node("out", "sink", json!({})),
+            node("beds-a", "resource_pool", json!({"capacity": 3})),
+            node("beds-b", "resource_pool", json!({"capacity": 3})),
+        ],
+        "edges": edges,
+        "schedules": [
+            {"id": "agenda", "name": "Agenda", "kind": "rate", "values": vec![12.0; 24]},
+            {"id": "doors", "name": "Puertas", "kind": "capacity", "values": vec![1.0; 24]}
+        ]
+    });
+    let r = c.call("create_scenario_from_spec", spec).await;
+    assert_eq!(r["issues"], json!([]), "{r}");
+    let r = c.call("run_monte_carlo", json!({"horizon_sec": SHORT.0, "replications": SHORT.1, "warmup_sec": 0.0})).await;
+    let done = r["kpis"]["throughput_per_hour"]["mean"].as_f64().unwrap_or_else(|| panic!("{r}"));
+    assert!((9.0..13.0).contains(&done), "{done} per hour");
+    // Without its pools, the block says what is missing.
+    let ops = json!([{"op": "delete_node", "id": "beds-a"}, {"op": "delete_node", "id": "beds-b"}]);
+    c.call("apply_batch_edits", json!({"operations": ops})).await;
+    let v = c.call("validate_model", json!({})).await;
+    assert_eq!(v["valid"], false);
+    assert!(v["issues"].as_array().unwrap().iter().any(|i| i["code"] == "no_resources" && i["node_id"] == "bed"), "{v}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

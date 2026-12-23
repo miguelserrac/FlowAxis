@@ -1,29 +1,30 @@
 import { useState } from "react";
 import { Sparkline } from "../charts/charts";
 import { DistributionEditor } from "../editors/DistributionEditor";
-import { ScheduleEditor } from "../editors/ScheduleEditor";
 import { useFormat } from "../lib/format";
 import { useT, type Key } from "../lib/i18n";
 import { hud, trendOf, useHud, useNodeFrame } from "../lib/live";
-import { attributesOf, categoriesOf, createSchedule, HOUR, patchEdge, patchNode, removeItems } from "../lib/model";
-import { edit, select, store, setView, updateSettings, useApp, useScenario } from "../lib/store";
+import { attributesOf, categoriesOf, createSchedule, hasUnits, HOLDS, HOUR, patchEdge, patchNode, removeItems, usersOfPool } from "../lib/model";
+import { edit, select, updateSettings, useApp, useScenario } from "../lib/store";
 import type {
+  ArrivalProcess,
   AttrInit,
   Clause,
   CompareOp,
   CostConfig,
-  Distribution,
   Edge,
   EntityClass,
+  Graph,
   Node,
   NodeOf,
   Scenario,
-  Schedule,
 } from "../lib/types";
 import { conditionText, OPERATORS } from "../studio/labels";
 import { issueText } from "../studio/Studio";
 import { Button, currencyUnit, cx, DurationInput, Empty, Field, NumberInput, Section, Segmented, Select, TextInput, Toggle } from "../ui/controls";
 import { Icon } from "../ui/icons";
+import { AssemblyForm, AssignForm, BatchForm, DelayForm, GateForm, ReleaseForm, SeizeForm, SeparateForm } from "./blocks";
+import { AttributeValue, ConstantInput, NeedsEditor, patch, SchedulePicker, setConfig, TimesEditor, TraceEditor } from "./forms";
 
 type Tab = "properties" | "costs" | "telemetry";
 
@@ -72,20 +73,6 @@ export function Inspector() {
   );
 }
 
-const patch = (id: string, f: (n: Node) => Node, merge?: string) => edit((g) => patchNode(g, id, f), { merge: merge && `${id}:${merge}` });
-/** Updates the configuration of a node, dropping undefined fields. */
-function setConfig<N extends Node>(node: N, change: Partial<N["config"]>, merge?: string) {
-  patch(
-    node.id,
-    (n) => {
-      const config: Record<string, unknown> = { ...n.config, ...change };
-      for (const k of Object.keys(config)) if (config[k] === undefined) delete config[k];
-      return { ...n, config } as unknown as Node;
-    },
-    merge,
-  );
-}
-
 function NodeHeader({ node, scenario }: { node: Node; scenario: Scenario }) {
   const t = useT();
   const issues = useApp((s) => s.issues).filter((i) => i.node_id === node.id);
@@ -120,10 +107,57 @@ function NodeProperties({ node, scenario }: { node: Node; scenario: Scenario }) 
       return <PoolForm node={node} scenario={scenario} />;
     case "sink":
       return <SinkForm node={node} />;
+    case "delay":
+      return <DelayForm node={node} scenario={scenario} />;
+    case "seize":
+      return <SeizeForm node={node} scenario={scenario} />;
+    case "release":
+      return <ReleaseForm node={node} scenario={scenario} />;
+    case "assign":
+      return <AssignForm node={node} scenario={scenario} />;
+    case "batch":
+      return <BatchForm node={node} />;
+    case "separate":
+      return <SeparateForm node={node} />;
+    case "assembly":
+      return <AssemblyForm node={node} scenario={scenario} />;
+    case "gate":
+      return <GateForm node={node} scenario={scenario} />;
   }
 }
 
 // -------------------------------------------------------------------- source
+
+const ARRIVALS = ["poisson", "interarrival", "nhpp", "appointments", "trace"] as const;
+
+/** Changes the arrival process, creating the weekly profile that it needs. */
+function setArrivals(g: Graph, id: string, type: ArrivalProcess["type"], t: ReturnType<typeof useT>): Graph {
+  let { schedules } = g;
+  const profile = (name: Key) => {
+    let s = schedules.find((x) => x.kind === "rate");
+    if (!s) {
+      s = createSchedule(g, "rate", t(name));
+      schedules = [...schedules, s];
+    }
+    return s.id;
+  };
+  const make = (): ArrivalProcess => {
+    switch (type) {
+      case "poisson":
+        return { type, rate_per_hour: 12 };
+      case "interarrival":
+        return { type, distribution: { type: "exponential", mean: 300 } };
+      case "nhpp":
+        return { type, schedule_id: profile("schedule.demand"), multiplier: 1 };
+      case "appointments":
+        return { type, schedule_id: profile("schedule.agenda"), lateness_mean_sec: 0, lateness_sd_sec: 0, no_show_pct: 0 };
+      case "trace":
+        return { type, times_sec: [0] };
+    }
+  };
+  const arrivals = make();
+  return patchNode({ ...g, schedules }, id, (n) => (n.type === "source" ? { ...n, config: { ...n.config, arrivals } } : n));
+}
 
 function SourceForm({ node, scenario }: { node: NodeOf<"source">; scenario: Scenario }) {
   const t = useT();
@@ -133,37 +167,17 @@ function SourceForm({ node, scenario }: { node: NodeOf<"source">; scenario: Scen
   return (
     <>
       <Section title={t("source.arrivals")}>
-        <Segmented
-          value={arrivals.type}
-          options={[
-            { value: "poisson", label: "Poisson" },
-            { value: "interarrival", label: t("source.interval") },
-            { value: "nhpp", label: "NHPP", title: t("source.nhpp_hint") },
-          ]}
-          onChange={(type) => {
-            if (type === arrivals.type) return;
-            if (type === "poisson") setConfig(node, { arrivals: { type, rate_per_hour: 12 } });
-            else if (type === "interarrival") setConfig(node, { arrivals: { type, distribution: { type: "exponential", mean: 300 } } });
-            else
-              edit((g) => {
-                let schedules = g.schedules;
-                let s = schedules.find((x) => x.kind === "rate");
-                if (!s) {
-                  s = createSchedule(g, "rate", t("schedule.demand"));
-                  schedules = [...schedules, s];
-                }
-                const id = s.id;
-                return patchNode({ ...g, schedules }, node.id, (n) => (n.type === "source" ? { ...n, config: { ...n.config, arrivals: { type, schedule_id: id, multiplier: 1 } } } : n));
-              });
-          }}
-        />
+        <Field label={t("source.process")}>
+          <Select value={arrivals.type} options={ARRIVALS.map((x) => ({ value: x, label: t(`source.${x}`) }))} onChange={(type) => type !== arrivals.type && edit((g) => setArrivals(g, node.id, type, t))} />
+        </Field>
+        <p className="note">{t(`source.${arrivals.type}_text`)}</p>
         {arrivals.type === "poisson" && (
           <Field label={t("source.rate")}>
             <NumberInput value={arrivals.rate_per_hour} unit="/h" onChange={(v) => setConfig(node, { arrivals: { type: "poisson", rate_per_hour: v } }, "rate")} />
           </Field>
         )}
         {arrivals.type === "interarrival" && (
-          <DistributionEditor label={t("source.interarrival")} value={arrivals.distribution} onChange={(distribution) => setConfig(node, { arrivals: { type: "interarrival", distribution } }, "arrivals")} />
+          <DistributionEditor label={t("source.interval")} value={arrivals.distribution} onChange={(distribution) => setConfig(node, { arrivals: { type: "interarrival", distribution } }, "arrivals")} />
         )}
         {arrivals.type === "nhpp" && (
           <>
@@ -173,6 +187,23 @@ function SourceForm({ node, scenario }: { node: NodeOf<"source">; scenario: Scen
             </Field>
           </>
         )}
+        {arrivals.type === "appointments" && (
+          <>
+            <SchedulePicker scenario={scenario} kind="rate" value={arrivals.schedule_id} onChange={(id) => id && setConfig(node, { arrivals: { ...arrivals, schedule_id: id } })} />
+            <div className="grid-2">
+              <Field label={t("source.lateness")} hint={t("source.lateness_hint")}>
+                <DurationInput min={-1e6} value={arrivals.lateness_mean_sec} onChange={(v) => setConfig(node, { arrivals: { ...arrivals, lateness_mean_sec: v } }, "late")} />
+              </Field>
+              <Field label={t("dist.p.std_dev")}>
+                <DurationInput value={arrivals.lateness_sd_sec} onChange={(v) => setConfig(node, { arrivals: { ...arrivals, lateness_sd_sec: v } }, "late_sd")} />
+              </Field>
+            </div>
+            <Field label={t("source.no_show")}>
+              <NumberInput max={100} unit="%" value={arrivals.no_show_pct} onChange={(v) => setConfig(node, { arrivals: { ...arrivals, no_show_pct: v } }, "no_show")} />
+            </Field>
+          </>
+        )}
+        {arrivals.type === "trace" && <TraceEditor value={arrivals} onChange={(next, merge) => setConfig(node, { arrivals: next }, merge)} />}
         <div className="grid-2">
           <Field label={t("source.batch")} hint={t("source.batch_hint")}>
             <NumberInput integer min={1} max={10000} value={batch_size} onChange={(v) => setConfig(node, { batch_size: v }, "batch")} />
@@ -242,38 +273,6 @@ function ClassCard({ value: c, onChange, onRemove }: { value: EntityClass; onCha
         {t("source.add_attribute")}
       </Button>
     </div>
-  );
-}
-
-function AttributeValue({ value, onChange }: { value: AttrInit; onChange: (v: AttrInit) => void }) {
-  const t = useT();
-  if (typeof value === "object") {
-    // Sampled attributes are plain numbers, not durations.
-    const params = Object.entries(value).filter((e): e is [string, number] => typeof e[1] === "number");
-    return (
-      <span className="sampled">
-        <span>{t(`dist.${value.type}`)}</span>
-        {params.map(([k, v]) => (
-          <NumberInput key={k} value={v} label={t(`dist.p.${k}` as Key)} onChange={(x) => onChange({ ...value, [k]: x } as Distribution)} />
-        ))}
-      </span>
-    );
-  }
-  return <ConstantInput value={value} onChange={onChange} />;
-}
-
-/** Accepts a number or a text. */
-function ConstantInput({ value, onChange }: { value: number | string; onChange: (v: number | string) => void }) {
-  const t = useT();
-  return (
-    <TextInput
-      value={String(value)}
-      label={t("dist.p.value")}
-      onChange={(x) => {
-        const n = Number(x.replace(",", "."));
-        onChange(x.trim() !== "" && Number.isFinite(n) ? n : x);
-      }}
-    />
   );
 }
 
@@ -349,11 +348,8 @@ function DivertPicker({ scenario, self, label, value, onChange }: { scenario: Sc
 function ServerForm({ node, scenario }: { node: NodeOf<"server">; scenario: Scenario }) {
   const t = useT();
   const c = node.config;
-  const pools = scenario.nodes.filter((n) => n.type === "resource_pool");
   const resources = c.resources ?? [];
   const overrides = c.service_overrides ?? [];
-  const categories = categoriesOf(scenario);
-  const free = categories.filter((x) => !overrides.some((o) => o.category === x));
   return (
     <>
       <Section title={t("server.capacity")}>
@@ -372,60 +368,27 @@ function ServerForm({ node, scenario }: { node: NodeOf<"server">; scenario: Scen
         )}
       </Section>
       <Section title={t("server.service")}>
-        <DistributionEditor label={t("server.service_time")} value={c.service} onChange={(service) => setConfig(node, { service }, "service")} />
-        {overrides.map((o, i) => (
-          <div className="sub-card" key={o.category}>
-            <div className="row">
-              <strong>{o.category}</strong>
-              <Button icon="trash" kind="ghost" small title={t("action.remove")} onClick={() => setConfig(node, { service_overrides: overrides.filter((_, k) => k !== i) })} />
-            </div>
-            <DistributionEditor
-              label={t("server.service_time")}
-              value={o.distribution}
-              onChange={(distribution) => setConfig(node, { service_overrides: overrides.map((x, k) => (k === i ? { ...x, distribution } : x)) }, `override${i}`)}
-            />
-          </div>
-        ))}
-        {free.length > 0 && (
-          <Field label={t("server.override")}>
-            <Select
-              value=""
-              options={[{ value: "", label: t("server.override_add") }, ...free.map((x) => ({ value: x, label: x }))]}
-              onChange={(category) => category && setConfig(node, { service_overrides: [...overrides, { category, distribution: structuredClone(c.service) }] })}
-            />
-          </Field>
-        )}
+        <TimesEditor
+          scenario={scenario}
+          label={t("server.service_time")}
+          value={c.service}
+          overrides={overrides}
+          onChange={(service, merge) => setConfig(node, { service }, merge)}
+          onOverrides={(service_overrides, merge) => setConfig(node, { service_overrides }, merge)}
+        />
+        <Toggle
+          checked={!!c.priority_preemption}
+          label={t("server.preemption")}
+          hint={t("server.preemption_hint")}
+          onChange={(on) => setConfig(node, { priority_preemption: on || undefined })}
+        />
       </Section>
       <Section title={t("server.setup")} initial={!!c.setup}>
         <Toggle checked={!!c.setup} label={t("server.setup_on")} hint={t("server.setup_hint")} onChange={(on) => setConfig(node, { setup: on ? { type: "deterministic", value: 120 } : undefined })} />
         {c.setup && <DistributionEditor label={t("server.setup_time")} value={c.setup} onChange={(setup) => setConfig(node, { setup }, "setup")} />}
       </Section>
       <Section title={t("server.resources")} initial={resources.length > 0}>
-        {pools.length === 0 && <p className="note">{t("server.no_pools")}</p>}
-        {resources.map((r, i) => (
-          <div className="attribute" key={i}>
-            <Select
-              label={t("node.resource_pool")}
-              value={r.pool_id}
-              options={pools.map((p) => ({ value: p.id, label: p.name, disabled: p.id !== r.pool_id && resources.some((x) => x.pool_id === p.id) }))}
-              onChange={(pool_id) => setConfig(node, { resources: resources.map((x, k) => (k === i ? { ...x, pool_id } : x)) })}
-            />
-            <NumberInput integer min={1} max={1000} value={r.units} label={t("server.units")} onChange={(units) => setConfig(node, { resources: resources.map((x, k) => (k === i ? { ...x, units } : x)) }, `units${i}`)} />
-            <Button icon="close" kind="ghost" small title={t("action.remove")} onClick={() => setConfig(node, { resources: resources.filter((_, k) => k !== i) })} />
-          </div>
-        ))}
-        {resources.length < pools.length && (
-          <Button
-            icon="plus"
-            small
-            onClick={() => {
-              const p = pools.find((x) => !resources.some((r) => r.pool_id === x.id));
-              if (p) setConfig(node, { resources: [...resources, { pool_id: p.id, units: 1 }] });
-            }}
-          >
-            {t("server.add_resource")}
-          </Button>
-        )}
+        <NeedsEditor scenario={scenario} value={resources} onChange={(next, merge) => setConfig(node, { resources: next }, merge)} />
         {resources.length > 0 && (
           <Field label={t("server.resource_priority")} hint={t("field.priority_hint")}>
             <NumberInput integer min={-1000} max={1000} value={c.resource_priority} onChange={(resource_priority) => setConfig(node, { resource_priority }, "rp")} />
@@ -473,43 +436,9 @@ function CapacityFields({ node, scenario, label }: { node: NodeOf<"server"> | No
   );
 }
 
-function SchedulePicker({ scenario, kind, value, onChange }: { scenario: Scenario; kind: Schedule["kind"]; value: string; onChange: (id: string | undefined) => void }) {
-  const t = useT();
-  const current = scenario.schedules.find((s) => s.id === value);
-  return (
-    <>
-      <div className="row">
-        <Select
-          label={t("schedule.title")}
-          value={value}
-          options={scenario.schedules.filter((s) => s.kind === kind || s.id === value).map((s) => ({ value: s.id, label: s.name }))}
-          onChange={onChange}
-        />
-        <Button
-          icon="edit"
-          kind="ghost"
-          small
-          title={t("schedule.open")}
-          onClick={() => {
-            store.set({ scheduleId: value });
-            setView("resources");
-          }}
-        />
-      </div>
-      {current && (
-        <ScheduleEditor
-          compact
-          value={current}
-          onChange={(values) => edit((g) => ({ ...g, schedules: g.schedules.map((s) => (s.id === value ? { ...s, values } : s)) }))}
-        />
-      )}
-    </>
-  );
-}
-
 function PoolForm({ node, scenario }: { node: NodeOf<"resource_pool">; scenario: Scenario }) {
   const t = useT();
-  const users = scenario.nodes.filter((n) => n.type === "server" && n.config.resources?.some((r) => r.pool_id === node.id));
+  const users = usersOfPool(scenario, node.id);
   return (
     <>
       <Section title={t("server.capacity")}>
@@ -519,7 +448,7 @@ function PoolForm({ node, scenario }: { node: NodeOf<"resource_pool">; scenario:
         {users.length === 0 && <p className="note">{t("pool.unused")}</p>}
         {users.map((u) => (
           <button key={u.id} type="button" className="link-row" onClick={() => select({ nodes: [u.id], edges: [] })}>
-            <Icon name="server" size={14} />
+            <Icon name={u.type} size={14} />
             {u.name}
           </button>
         ))}
@@ -566,7 +495,8 @@ function RouterForm({ node, scenario }: { node: NodeOf<"router">; scenario: Scen
   );
 }
 
-const ordered = (r: Node) => r.type === "router" && (r.config.rule === "conditional" || r.config.rule === "overflow");
+const copies = (n: Node) => n.type === "separate" && n.config.mode === "duplicate";
+const ordered = (r: Node) => copies(r) || (r.type === "router" && (r.config.rule === "conditional" || r.config.rule === "overflow"));
 
 /** Destinations of a node, in evaluation order when it matters. */
 function OutgoingEdges({ from, scenario, current }: { from: Node; scenario: Scenario; current?: string }) {
@@ -574,7 +504,7 @@ function OutgoingEdges({ from, scenario, current }: { from: Node; scenario: Scen
   const f = useFormat();
   const out = scenario.edges.filter((e) => e.from === from.id);
   const total = out.reduce((a, e) => a + e.weight, 0);
-  const weighted = from.type !== "router" || from.config.rule === "probabilistic";
+  const weighted = !copies(from) && (from.type !== "router" || from.config.rule === "probabilistic");
   const swap = (i: number, j: number) =>
     edit((g) => {
       const edges = [...g.edges];
@@ -636,6 +566,7 @@ function EdgeEditor({ edge, scenario }: { edge: Edge; scenario: Scenario }) {
       {conditional && <ConditionEditor edge={edge} scenario={scenario} />}
       <Section title={t("edge.from", { name: from.name })}>
         {from.type === "router" && <p className="note">{t(`rule.${from.config.rule}_text`)}</p>}
+        {copies(from) && <p className="note">{t("separate.duplicate_text")}</p>}
         <OutgoingEdges from={from} scenario={scenario} current={edge.id} />
       </Section>
       <div className="padded">
@@ -703,10 +634,10 @@ function ConditionEditor({ edge, scenario }: { edge: Edge; scenario: Scenario })
 
 function CostsAndFailures({ node }: { node: Node }) {
   const t = useT();
-  const channels = node.type === "server" || node.type === "resource_pool";
+  const channels = hasUnits(node);
   const cost = (key: keyof CostConfig, unit: string) => (
     <Field label={t(`cost.${key}`)} hint={t(`cost.${key}_text`)} key={key}>
-      <NumberInput value={node.cost[key]} unit={unit} onChange={(v) => patch(node.id, (n) => ({ ...n, cost: { ...n.cost, [key]: v } }), key)} />
+      <NumberInput value={node.cost[key] ?? 0} unit={unit} onChange={(v) => patch(node.id, (n) => ({ ...n, cost: { ...n.cost, [key]: v } }), key)} />
     </Field>
   );
   const hour = currencyUnit("h");
@@ -715,7 +646,8 @@ function CostsAndFailures({ node }: { node: Node }) {
       <Section title={t("cost.title")}>
         {cost("fixed_per_hour", hour)}
         {channels && [cost("active_per_hour", hour), cost("idle_per_hour", hour)]}
-        {(node.type === "queue" || node.type === "server") && cost("holding_per_hour", hour)}
+        {node.type !== "source" && node.type !== "sink" && cost("per_use", currencyUnit())}
+        {(node.type === "server" || node.type === "delay" || HOLDS.has(node.type)) && cost("holding_per_hour", hour)}
         {node.type === "queue" && cost("abandon_penalty", currencyUnit())}
         {node.type === "sink" && [cost("sla_penalty", currencyUnit()), cost("revenue_per_entity", currencyUnit())]}
         <p className="note">{t(channels ? "cost.note_channels" : "cost.note_node")}</p>
@@ -767,7 +699,8 @@ function NodeTelemetry({ node, scenario }: { node: Node; scenario: Scenario }) {
   const x = useNodeFrame(node.id);
   const time = useHud((s) => s.time);
   const stats = scenario.last_result?.nodes.find((n) => n.node_id === node.id);
-  const station = node.type === "server" || node.type === "resource_pool";
+  const station = hasUnits(node);
+  const waits = station || HOLDS.has(node.type);
   if (!x || time === 0) {
     return (
       <>
@@ -785,8 +718,9 @@ function NodeTelemetry({ node, scenario }: { node: Node; scenario: Scenario }) {
             <Figure label={t(node.type === "server" ? "telemetry.busy" : "telemetry.in_use")} value={`${x.b} / ${x.o}`} />
           </>
         )}
-        {(station || node.type === "queue") && <Figure label={t(station ? "telemetry.requests" : "telemetry.waiting")} value={f.int(x.q)} />}
-        {(station || node.type === "queue") && <Figure label={t("telemetry.wait")} value={f.dur(x.w)} />}
+        {node.type === "delay" && <Figure label={t("telemetry.inside")} value={f.int(x.b)} />}
+        {waits && <Figure label={t(station ? "telemetry.requests" : "telemetry.waiting")} value={f.int(x.q)} />}
+        {waits && <Figure label={t("telemetry.wait")} value={f.dur(x.w)} />}
         {node.type === "server" && (
           <>
             {x.blocked > 0 && <Figure label={t("telemetry.blocked")} value={f.int(x.blocked)} tone="bad" />}
@@ -796,7 +730,7 @@ function NodeTelemetry({ node, scenario }: { node: Node; scenario: Scenario }) {
         )}
         <Figure label={t(node.type === "source" ? "telemetry.created" : "telemetry.passed")} value={f.int(x.n)} />
         {x.l > 0 && <Figure label={t("telemetry.lost")} value={f.int(x.l)} tone="warn" />}
-        {node.type === "queue" && <LiveTrend id={node.id} />}
+        {HOLDS.has(node.type) && <LiveTrend id={node.id} />}
       </Section>
       {stats && <ResultSummary node={node} scenario={scenario} />}
     </>
@@ -827,8 +761,8 @@ function ResultSummary({ node, scenario }: { node: Node; scenario: Scenario }) {
   return (
     <Section title={t("telemetry.last_run", { n: r.config.replications })}>
       {scenario.result_stale && <p className="note warn">{t("mc.stale")}</p>}
-      {(node.type === "server" || node.type === "resource_pool") && <Figure label={t("telemetry.utilization")} value={ci(s.utilization, (v) => f.num(v * 100)) + f.percent} tone={tone(s.utilization.mean)} />}
-      {node.type !== "source" && node.type !== "sink" && <Figure label={t("telemetry.wait")} value={ci(s.wait_sec, (v) => f.num(f.durValue(v))) + ` ${f.unit}`} />}
+      {hasUnits(node) && <Figure label={t("telemetry.utilization")} value={ci(s.utilization, (v) => f.num(v * 100)) + f.percent} tone={tone(s.utilization.mean)} />}
+      {(hasUnits(node) || HOLDS.has(node.type)) && <Figure label={t("telemetry.wait")} value={ci(s.wait_sec, (v) => f.num(f.durValue(v))) + ` ${f.unit}`} />}
       <Figure label={t("telemetry.served_rate")} value={`${f.num(s.served_per_hour.mean)}/h`} />
       {s.cost_per_hour !== 0 && <Figure label={t("telemetry.cost")} value={`${f.money(s.cost_per_hour)}/h`} />}
       {b && <Figure label={t("bottleneck.score")} value={`${f.num(b.score, 0)} / 100`} tone={b.level === "healthy" ? "ok" : b.level === "pressure" ? "warn" : "bad"} />}

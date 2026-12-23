@@ -5,7 +5,7 @@ use flowaxis_core::templates::{build, Lang, Template};
 use flowaxis_core::*;
 
 fn main() -> Result<(), String> {
-    for t in [Template::Clinic, Template::Supermarket, Template::Factory, Template::Warehouse] {
+    for t in Template::ALL {
         let p = build(t, Lang::En);
         println!("\n== {}", p.meta.name);
         for s in &p.scenarios {

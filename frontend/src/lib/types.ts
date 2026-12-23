@@ -9,10 +9,22 @@ export interface RunConfig {
   seed: number;
   max_threads: number;
 }
+export interface SpecialDay {
+  /** YYYY-MM-DD, or MM-DD to repeat it every year. */
+  date: string;
+  name: string;
+  /** Weekday whose pattern applies, 0 = Monday. */
+  follows?: number;
+  demand: number;
+  capacity: number;
+}
 export interface Calendar {
   enabled: boolean;
   start_day: number;
   start_hour: number;
+  start_date?: string;
+  monthly?: number[];
+  special_days?: SpecialDay[];
 }
 export interface Settings {
   time_unit: TimeUnit;
@@ -95,7 +107,9 @@ export type DistributionType = Distribution["type"];
 export type ArrivalProcess =
   | { type: "poisson"; rate_per_hour: number }
   | { type: "interarrival"; distribution: Distribution }
-  | { type: "nhpp"; schedule_id: string; multiplier: number };
+  | { type: "nhpp"; schedule_id: string; multiplier: number }
+  | { type: "appointments"; schedule_id: string; lateness_mean_sec: number; lateness_sd_sec: number; no_show_pct: number }
+  | { type: "trace"; times_sec: number[]; categories?: string[]; repeat_every_sec?: number };
 
 export type AttrInit = number | string | Distribution;
 export interface EntityClass {
@@ -118,16 +132,27 @@ export interface QueueConfig {
   divert_to?: string;
   reneging?: { patience: Distribution; divert_to?: string };
 }
+export interface ResourceNeed {
+  pool_id: string;
+  units: number;
+  /** Other pools that can provide the units, in order of preference. */
+  alternatives?: string[];
+}
+export interface ServiceOverride {
+  category: string;
+  distribution: Distribution;
+}
 export interface ServerConfig {
   capacity: number;
   schedule_id?: string;
   shift_policy: "finish_current" | "preempt_resume";
   service: Distribution;
-  service_overrides?: { category: string; distribution: Distribution }[];
+  service_overrides?: ServiceOverride[];
   setup?: Distribution;
   failures?: { mtbf: Distribution; mttr: Distribution };
-  resources?: { pool_id: string; units: number }[];
+  resources?: ResourceNeed[];
   resource_priority: number;
+  priority_preemption?: boolean;
 }
 export type RoutingRule = "probabilistic" | "conditional" | "join_shortest_queue" | "round_robin" | "overflow";
 export interface RouterConfig {
@@ -142,10 +167,50 @@ export interface SinkConfig {
   sla_target_sec?: number;
   counts_as_completed: boolean;
 }
+export interface DelayConfig {
+  duration: Distribution;
+  overrides?: ServiceOverride[];
+}
+export interface SeizeConfig {
+  resources: ResourceNeed[];
+  priority: number;
+}
+export interface ReleaseConfig {
+  /** Pools to give back; empty for everything. */
+  pools: string[];
+}
+export type AssignOp = "set" | "add" | "multiply";
+export interface Assignment {
+  target: string;
+  op: AssignOp;
+  value: AttrInit;
+}
+export interface AssignConfig {
+  operations: Assignment[];
+}
+export interface BatchConfig {
+  size: number;
+  max_wait_sec?: number;
+  by_category: boolean;
+  category?: string;
+}
+export interface SeparateConfig {
+  mode: "split" | "duplicate";
+  copies: number;
+}
+export interface AssemblyConfig {
+  pieces: { from: string; units: number }[];
+  main_input?: string;
+  same_origin: boolean;
+}
+export interface GateConfig {
+  schedule_id?: string;
+}
 export interface CostConfig {
   fixed_per_hour: number;
   active_per_hour: number;
   idle_per_hour: number;
+  per_use?: number;
   holding_per_hour: number;
   abandon_penalty: number;
   sla_penalty: number;
@@ -157,7 +222,15 @@ export type NodeKind =
   | { type: "server"; config: ServerConfig }
   | { type: "router"; config: RouterConfig }
   | { type: "resource_pool"; config: PoolConfig }
-  | { type: "sink"; config: SinkConfig };
+  | { type: "sink"; config: SinkConfig }
+  | { type: "delay"; config: DelayConfig }
+  | { type: "seize"; config: SeizeConfig }
+  | { type: "release"; config: ReleaseConfig }
+  | { type: "assign"; config: AssignConfig }
+  | { type: "batch"; config: BatchConfig }
+  | { type: "separate"; config: SeparateConfig }
+  | { type: "assembly"; config: AssemblyConfig }
+  | { type: "gate"; config: GateConfig };
 export type NodeType = NodeKind["type"];
 export type Node = { id: string; name: string; x: number; y: number; cost: CostConfig } & NodeKind;
 export type NodeOf<T extends NodeType> = Extract<Node, { type: T }>;
@@ -495,7 +568,7 @@ export interface Recovery {
   at: number;
   thumb: Thumbnail;
 }
-export type Sector = "health" | "retail" | "industry" | "logistics";
+export type Sector = "health" | "retail" | "industry" | "logistics" | "services";
 export interface TemplateInfo {
   id: string;
   own: boolean;

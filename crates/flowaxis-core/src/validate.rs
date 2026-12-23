@@ -1,5 +1,6 @@
 //! Structural and semantic checks of a scenario.
 
+use crate::compile::CompiledModel;
 use crate::dist;
 use crate::model::*;
 use schemars::JsonSchema;
@@ -14,6 +15,9 @@ pub enum Severity {
     /// The scenario runs, but something looks unintended.
     Warning,
 }
+
+/// Largest group or number of pieces.
+const MAX_GROUP: u32 = 10_000;
 
 /// One finding. `code` is stable and used by the interface to translate the text.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -100,7 +104,7 @@ pub fn validate(sc: &Scenario) -> Vec<Issue> {
             r.bad("invalid_position", n, "", "the position must be finite");
         }
         let c = &n.cost;
-        if [c.fixed_per_hour, c.active_per_hour, c.idle_per_hour, c.holding_per_hour, c.abandon_penalty, c.sla_penalty, c.revenue_per_entity]
+        if [c.fixed_per_hour, c.active_per_hour, c.idle_per_hour, c.holding_per_hour, c.abandon_penalty, c.sla_penalty, c.revenue_per_entity, c.per_use]
             .iter()
             .any(|v| !v.is_finite() || *v < 0.0)
         {
@@ -126,7 +130,40 @@ pub fn validate(sc: &Scenario) -> Vec<Issue> {
 
     let kind_of = |id: &str| by_id.get(id).map(|n| &n.kind);
     let destination = |id: &str| {
-        matches!(kind_of(id), Some(NodeKind::Queue(_) | NodeKind::Server(_) | NodeKind::Router(_) | NodeKind::Sink(_)))
+        !matches!(kind_of(id), None | Some(NodeKind::Source(_) | NodeKind::ResourcePool(_)))
+    };
+
+    let needs = |n: &Node, list: &[ResourceNeed], r: &mut Report| {
+        let mut pools = HashSet::new();
+        for q in list {
+            let mut options = HashSet::new();
+            let mut enough = false;
+            let mut peaks = 0;
+            for p in q.options() {
+                let Some(NodeKind::ResourcePool(c)) = kind_of(p) else {
+                    r.bad("unknown_resource", n, p, &format!("unknown resource pool `{p}`"));
+                    return;
+                };
+                let peak = c.schedule_id.as_deref().and_then(|s| sc.schedule(s)).map_or(c.capacity, |s| s.peak().round() as u32);
+                enough |= q.units <= peak;
+                peaks = peaks.max(peak);
+                if !options.insert(p) {
+                    r.bad("invalid_resource", n, p, "an alternative resource is repeated");
+                }
+            }
+            if q.units == 0 || !pools.insert(&q.pool_id) {
+                r.bad("invalid_resource", n, &q.pool_id, "resource needs must be positive and not repeated");
+            } else if !enough {
+                r.push(
+                    Severity::Error,
+                    false,
+                    "resource_too_small",
+                    Some(n),
+                    Some(&q.pool_id),
+                    format!("{}: needs {} units but the pool never has more than {peaks}", n.name, q.units),
+                );
+            }
+        }
     };
 
     for n in &sc.nodes {
@@ -156,6 +193,26 @@ pub fn validate(sc: &Scenario) -> Vec<Issue> {
                         r.dist(n, "arrivals", distribution);
                         if matches!(distribution, Distribution::Deterministic { value } if *value <= 0.0) {
                             r.bad("invalid_rate", n, "arrivals", "the time between arrivals must be positive");
+                        }
+                    }
+                    ArrivalProcess::Appointments { lateness_mean_sec, lateness_sd_sec, no_show_pct, .. } => {
+                        let near = |v: f64| v.is_finite() && v.abs() <= 7.0 * 24.0 * HOUR;
+                        if !near(*lateness_mean_sec) || !near(*lateness_sd_sec) || *lateness_sd_sec < 0.0 || !(0.0..=100.0).contains(no_show_pct) {
+                            r.bad("invalid_agenda", n, "", "check the punctuality of the appointments and the share of absences (0 to 100)");
+                        }
+                    }
+                    ArrivalProcess::Trace { times_sec, categories, repeat_every_sec } => {
+                        let last = times_sec.last().copied().unwrap_or(0.0);
+                        if times_sec.is_empty() {
+                            r.push(Severity::Error, false, "empty_trace", Some(n), None, format!("{}: there are no recorded arrivals", n.name));
+                        } else if times_sec.len() > MAX_TRACE
+                            || !times_sec.iter().all(|t| t.is_finite() && *t >= 0.0)
+                            || !times_sec.is_sorted()
+                            || !(categories.is_empty() || categories.len() == times_sec.len())
+                            || categories.iter().any(String::is_empty)
+                            || repeat_every_sec.is_some_and(|e| !(e.is_finite() && e >= last && e > 0.0))
+                        {
+                            r.bad("invalid_trace", n, "", "recorded arrivals need up to 50000 increasing instants, one category for each (or none) and a repetition longer than the record");
                         }
                     }
                     ArrivalProcess::Nhpp { multiplier, .. } => {
@@ -192,7 +249,7 @@ pub fn validate(sc: &Scenario) -> Vec<Issue> {
                     r.dist(n, "patience", &rg.patience);
                 }
                 for d in [c.divert_to.as_deref(), c.reneging.as_ref().and_then(|g| g.divert_to.as_deref())].into_iter().flatten() {
-                    if !destination(d) || d == n.id {
+                    if !destination(d) || d == n.id || matches!(kind_of(d), Some(NodeKind::Assembly(_))) {
                         r.bad("invalid_divert", n, d, &format!("invalid diversion target `{d}`"));
                     }
                 }
@@ -215,30 +272,84 @@ pub fn validate(sc: &Scenario) -> Vec<Issue> {
                         r.bad("invalid_mtbf", n, "", "the mean time between failures must be at least one second");
                     }
                 }
-                let mut pools = HashSet::new();
-                for q in &c.resources {
-                    match kind_of(&q.pool_id) {
-                        Some(NodeKind::ResourcePool(p)) => {
-                            let peak = p
-                                .schedule_id
-                                .as_deref()
-                                .and_then(|s| sc.schedule(s))
-                                .map_or(p.capacity, |s| s.peak().round() as u32);
-                            if q.units == 0 || !pools.insert(&q.pool_id) {
-                                r.bad("invalid_resource", n, &q.pool_id, "resource needs must be positive and not repeated");
-                            } else if q.units > peak {
-                                r.push(
-                                    Severity::Error,
-                                    false,
-                                    "resource_too_small",
-                                    Some(n),
-                                    Some(&q.pool_id),
-                                    format!("{}: needs {} units but the pool never has more than {peak}", n.name, q.units),
-                                );
-                            }
-                        }
-                        _ => r.bad("unknown_resource", n, &q.pool_id, &format!("unknown resource pool `{}`", q.pool_id)),
+                needs(n, &c.resources, &mut r);
+                if c.priority_preemption && n_feeders(sc, &n.id).any(|q| matches!(&q.kind, NodeKind::Queue(k) if k.discipline != Discipline::Priority)) {
+                    r.push(
+                        Severity::Warning,
+                        false,
+                        "preemption_order",
+                        Some(n),
+                        None,
+                        format!("{}: only the first of the queue can interrupt; use the priority discipline before it", n.name),
+                    );
+                }
+            }
+            NodeKind::Delay(c) => {
+                r.dist(n, "duration", &c.duration);
+                for o in &c.overrides {
+                    r.dist(n, &o.category, &o.distribution);
+                }
+            }
+            NodeKind::Seize(c) => {
+                needs(n, &c.resources, &mut r);
+                if c.resources.is_empty() {
+                    r.push(Severity::Error, false, "no_resources", Some(n), None, format!("{}: choose the resources that it takes", n.name));
+                }
+            }
+            NodeKind::Release(c) => {
+                for p in &c.pools {
+                    if !matches!(kind_of(p), Some(NodeKind::ResourcePool(_))) {
+                        r.bad("unknown_resource", n, p, &format!("unknown resource pool `{p}`"));
                     }
+                }
+                let taken = |p: &String| sc.nodes.iter().any(|m| matches!(&m.kind, NodeKind::Seize(s) if s.resources.iter().any(|q| q.options().any(|o| o == p))));
+                let any = sc.nodes.iter().any(|m| matches!(m.kind, NodeKind::Seize(_)));
+                if !any || c.pools.iter().any(|p| !taken(p)) {
+                    r.push(Severity::Warning, false, "nothing_to_release", Some(n), None, format!("{}: no block takes what this one gives back", n.name));
+                }
+            }
+            NodeKind::Assign(c) => {
+                for o in &c.operations {
+                    let number = !matches!(o.value, AttrInit::Text(_));
+                    let ok = match o.target.as_str() {
+                        "" => false,
+                        "category" => o.op == AssignOp::Set && matches!(&o.value, AttrInit::Text(t) if !t.is_empty()),
+                        "priority" => number,
+                        _ => number || o.op == AssignOp::Set,
+                    };
+                    if !ok || matches!(o.value, AttrInit::Number(x) if !x.is_finite()) {
+                        r.bad("invalid_assignment", n, &o.target, "a category needs a text, and the priority and any sum or product need a number");
+                    }
+                    if let AttrInit::Sampled(d) = &o.value {
+                        r.dist(n, &o.target, d);
+                    }
+                }
+                if c.operations.is_empty() {
+                    r.push(Severity::Warning, false, "empty_assign", Some(n), None, format!("{}: it does not change anything", n.name));
+                }
+            }
+            NodeKind::Batch(c) => {
+                if c.size == 0 || c.size > MAX_GROUP || c.max_wait_sec.is_some_and(|w| !(w.is_finite() && w > 0.0)) {
+                    r.bad("invalid_group", n, "", "the size must be between 1 and 10000 and the maximum wait positive");
+                }
+            }
+            NodeKind::Separate(c) => {
+                if c.mode == SeparateMode::Duplicate && (c.copies == 0 || c.copies > 1_000) {
+                    r.bad("invalid_group", n, "", "the number of copies must be between 1 and 1000");
+                }
+            }
+            NodeKind::Assembly(c) => {
+                if c.pieces.iter().any(|p| p.units == 0 || p.units > MAX_GROUP) {
+                    r.bad("invalid_group", n, "", "the units of each piece must be between 1 and 10000");
+                }
+                let inputs: Vec<&Edge> = sc.edges.iter().filter(|e| e.to == n.id).collect();
+                if inputs.len() == 1 && c.pieces.iter().all(|p| p.from != inputs[0].from || p.units == 1) {
+                    r.push(Severity::Warning, false, "single_input", Some(n), None, format!("{}: with one input there is nothing to join", n.name));
+                }
+            }
+            NodeKind::Gate(c) => {
+                if c.schedule_id.is_none() {
+                    r.push(Severity::Warning, false, "gate_open", Some(n), None, format!("{}: without a schedule it is always open", n.name));
                 }
             }
             NodeKind::ResourcePool(c) => {
@@ -262,11 +373,7 @@ pub fn validate(sc: &Scenario) -> Vec<Issue> {
         if e.id.is_empty() || !edge_ids.insert(&e.id) {
             r.edge("duplicate_id", e, format!("duplicated edge identifier `{}`", e.id));
         }
-        if !matches!(
-            kind_of(&e.from),
-            Some(NodeKind::Source(_) | NodeKind::Queue(_) | NodeKind::Server(_) | NodeKind::Router(_))
-        ) || !destination(&e.to)
-        {
+        if matches!(kind_of(&e.from), None | Some(NodeKind::Sink(_) | NodeKind::ResourcePool(_))) || !destination(&e.to) {
             r.edge("invalid_edge", e, format!("{label}: these nodes cannot be connected"));
         } else if !pairs.insert((&e.from, &e.to)) {
             r.edge("duplicate_edge", e, format!("{label}: the connection already exists"));
@@ -289,53 +396,41 @@ pub fn validate(sc: &Scenario) -> Vec<Issue> {
     r.0
 }
 
-/// Stations and blocking queues that hold their entities until the next one has
-/// room can end up waiting for each other when they form a loop.
+/// Blocks that keep a place or a resource until the next one accepts can end up
+/// waiting for each other.
 fn circular_waits(sc: &Scenario, r: &mut Report) {
-    let bounded = |id: &str| {
-        matches!(sc.node(id).map(|n| &n.kind), Some(NodeKind::Server(_)))
-            || matches!(sc.node(id).map(|n| &n.kind), Some(NodeKind::Queue(c)) if c.capacity.is_some() && c.full_policy == FullPolicy::Blocking && c.reneging.is_none())
-    };
-    let at = |id: &str| sc.nodes.iter().position(|n| n.id == id).unwrap_or(0) as u32;
-    let adj: Vec<Vec<u32>> = sc
-        .nodes
-        .iter()
-        .map(|n| {
-            let mut to = Vec::new();
-            let mut seen = HashSet::new();
-            let mut stack: Vec<&str> = if bounded(&n.id) { vec![&n.id] } else { vec![] };
-            while let Some(i) = stack.pop() {
-                for e in sc.edges.iter().filter(|e| e.from == i) {
-                    if !seen.insert(e.to.as_str()) {
-                        continue;
-                    }
-                    if matches!(sc.node(&e.to).map(|n| &n.kind), Some(NodeKind::Router(_))) {
-                        stack.push(&e.to);
-                    } else if bounded(&e.to) && e.to != n.id {
-                        to.push(at(&e.to));
-                    }
-                }
-            }
-            to
-        })
-        .collect();
-    let loops = crate::compile::on_cycles(&adj);
-    if let Some(first) = loops.iter().map(|i| &sc.nodes[*i as usize]).find(|n| matches!(n.kind, NodeKind::Queue(_))).or(loops.first().map(|i| &sc.nodes[*i as usize])) {
-        let names: Vec<&str> = loops.iter().map(|i| sc.nodes[*i as usize].name.as_str()).collect();
+    let loops = CompiledModel::build(sc, &Calendar::default()).circular_waits();
+    let nodes: Vec<&Node> = loops.iter().map(|i| &sc.nodes[*i as usize]).collect();
+    if let Some(first) = nodes.iter().find(|n| matches!(n.kind, NodeKind::Queue(_))).or(nodes.first()) {
+        let names = nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>().join(", ");
         r.push(
             Severity::Warning,
             false,
             "deadlock_risk",
             Some(first),
-            Some(&names.join(", ")),
-            format!("{}: loop of blocks that wait for each other ({}); they can block forever", first.name, names.join(", ")),
+            Some(&names),
+            format!("{}: loop of blocks that wait for each other ({names}); they can block forever", first.name),
         );
     }
 }
 
-/// Stations and pools that receive more work than they can do on average.
+/// Queues connected directly to a node.
+fn n_feeders<'a>(sc: &'a Scenario, id: &'a str) -> impl Iterator<Item = &'a Node> {
+    sc.edges.iter().filter(move |e| e.to == id).filter_map(|e| sc.node(&e.from))
+}
+
+/// Stations and pools that receive more work than they can do on average, and
+/// loops that create entities faster than they leave.
 fn overload(sc: &Scenario, r: &mut Report) {
-    for t in crate::traffic::estimate_traffic(sc) {
+    let traffic = crate::traffic::estimate_traffic(sc);
+    let of = |i: &Node| traffic.iter().find(|t| t.node_id == i.id);
+    let sources: f64 = sc.nodes.iter().filter(|n| matches!(n.kind, NodeKind::Source(_))).filter_map(|n| Some(of(n)?.arrivals_per_hour)).sum();
+    for n in sc.nodes.iter().filter(|n| matches!(&n.kind, NodeKind::Separate(c) if c.mode == SeparateMode::Duplicate)) {
+        if of(n).is_some_and(|t| t.arrivals_per_hour.is_nan() || t.arrivals_per_hour > 1e6 * sources) {
+            r.push(Severity::Warning, false, "endless_copies", Some(n), None, format!("{}: its copies come back and multiply without end", n.name));
+        }
+    }
+    for t in traffic {
         let (Some(rho), Some(n)) = (t.rho, sc.node(&t.node_id)) else { continue };
         // A schedule that never opens is reported on its own.
         if !t.certain || !(0.9995..1e6).contains(&rho) {
@@ -405,9 +500,9 @@ fn connectivity(sc: &Scenario, r: &mut Report) {
 
     for (i, node) in sc.nodes.iter().enumerate() {
         if let NodeKind::ResourcePool(_) = node.kind {
-            let used = sc.nodes.iter().any(|m| matches!(&m.kind, NodeKind::Server(s) if s.resources.iter().any(|q| q.pool_id == node.id)));
+            let used = sc.nodes.iter().any(|m| m.kind.needs().iter().any(|q| q.options().any(|p| *p == node.id)));
             if !used {
-                r.push(Severity::Warning, false, "unused_pool", Some(node), None, format!("{}: no station uses this pool", node.name));
+                r.push(Severity::Warning, false, "unused_pool", Some(node), None, format!("{}: no block uses this pool", node.name));
             }
             continue;
         }
@@ -439,15 +534,15 @@ fn connectivity(sc: &Scenario, r: &mut Report) {
         }
     }
 
-    // A loop without any station would never advance the clock.
-    let instant = |k: &NodeKind| matches!(k, NodeKind::Router(_) | NodeKind::Queue(_));
+    // A loop without any station or delay would never advance the clock.
+    let instant = |k: &NodeKind| !matches!(k, NodeKind::Server(_) | NodeKind::Delay(_) | NodeKind::Source(_) | NodeKind::Sink(_) | NodeKind::ResourcePool(_));
     let loops: Vec<Vec<usize>> = (0..n)
         .map(|i| if is(i, instant) { fwd[i].iter().copied().filter(|t| is(*t, instant)).collect() } else { vec![] })
         .collect();
     for i in (0..n).filter(|i| is(*i, instant)) {
         if sweep(&loops, loops[i].clone())[i] {
             let node = &sc.nodes[i];
-            r.push(err, false, "instant_loop", Some(node), None, format!("{}: belongs to a loop without any station", node.name));
+            r.push(err, false, "instant_loop", Some(node), None, format!("{}: belongs to a loop without any station or delay", node.name));
         }
     }
 }

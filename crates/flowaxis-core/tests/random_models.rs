@@ -26,7 +26,39 @@ impl Rand {
     }
 }
 
-fn model(r: &mut Rand) -> Scenario {
+/// One of the blocks that are neither queues nor stations.
+fn block(r: &mut Rand, pools: u64) -> NodeKind {
+    let any = |r: &mut Rand| format!("pool{}", r.below(pools.max(1)));
+    match r.below(if pools > 0 { 13 } else { 7 }) {
+        0 => NodeKind::Delay(DelayConfig { duration: exp(100.0), overrides: vec![] }),
+        1 => NodeKind::Batch(BatchConfig {
+            size: 1 + r.below(4) as u32,
+            max_wait_sec: r.chance(60).then_some(300.0),
+            by_category: r.chance(40),
+            category: r.chance(20).then(|| "a".into()),
+        }),
+        2 => NodeKind::Separate(SeparateConfig::default()),
+        3 => NodeKind::Separate(SeparateConfig { mode: SeparateMode::Duplicate, copies: 1 }),
+        4 => NodeKind::Assembly(AssemblyConfig { same_origin: r.chance(30), ..Default::default() }),
+        5 => NodeKind::Gate(GateConfig { schedule_id: Some("shift".into()) }),
+        6 => {
+            let set = |target: &str, op, value| Assignment { target: target.into(), op, value };
+            let operations = r.pick(&[
+                vec![set("priority", AssignOp::Add, AttrInit::Number(1.0))],
+                vec![set("size", AssignOp::Set, AttrInit::Sampled(exp(3.0))), set("category", AssignOp::Set, AttrInit::Text("b".into()))],
+            ]);
+            NodeKind::Assign(AssignConfig { operations })
+        }
+        7..=9 => {
+            let pool_id = any(r);
+            let alternatives = (0..pools).map(|p| format!("pool{p}")).filter(|p| *p != pool_id && r.chance(30)).collect();
+            NodeKind::Seize(SeizeConfig { resources: vec![ResourceNeed { pool_id, units: 1, alternatives }], priority: r.below(3) as i32 })
+        }
+        _ => NodeKind::Release(ReleaseConfig { pools: if r.chance(60) { vec![] } else { vec![any(r)] } }),
+    }
+}
+
+fn model(r: &mut Rand, rich: bool) -> Scenario {
     let mut nodes = Vec::new();
     let mut edges: Vec<(String, String)> = Vec::new();
     let mut classes = vec![class("a", 2.0, 0), class("b", 1.0, 3)];
@@ -46,7 +78,8 @@ fn model(r: &mut Rand) -> Scenario {
     let stages = 2 + r.below(6);
     for i in 0..stages {
         let id = format!("n{i}");
-        let kind = match r.below(10) {
+        let kind = match r.below(if rich { 20 } else { 10 }) {
+            10.. => block(r, pools),
             0..=3 => {
                 let mut q = QueueConfig { discipline: r.pick(&[Discipline::Fifo, Discipline::Lifo, Discipline::Priority, Discipline::Spt]), ..Default::default() };
                 if r.chance(60) {
@@ -66,10 +99,11 @@ fn model(r: &mut Rand) -> Scenario {
                 s.failures = r.chance(30).then(|| Failures { mtbf: exp(900.0), mttr: exp(200.0) });
                 for p in 0..pools {
                     if r.chance(50) {
-                        s.resources.push(ResourceNeed { pool_id: format!("pool{p}"), units: 1 });
+                        s.resources.push(ResourceNeed { pool_id: format!("pool{p}"), units: 1, alternatives: vec![] });
                     }
                 }
                 s.resource_priority = r.below(3) as i32;
+                s.priority_preemption = rich && r.chance(40);
                 NodeKind::Server(s)
             }
             _ => router(r.pick(&[RoutingRule::Probabilistic, RoutingRule::RoundRobin, RoutingRule::JoinShortestQueue, RoutingRule::Overflow]), r.chance(50).then_some(2)),
@@ -110,10 +144,10 @@ fn describe(s: &Scenario) -> String {
 }
 
 /// Checks one generated model; true when it ended in a circular wait.
-fn check(index: u64) -> bool {
+fn check(index: u64, rich: bool) -> bool {
     let mut r = Rand((index + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let s = loop {
-        let s = model(&mut r);
+        let s = model(&mut r, rich);
         if !validate(&s).iter().any(|i| i.severity == Severity::Error) {
             break s;
         }
@@ -128,28 +162,36 @@ fn check(index: u64) -> bool {
         e.audit().unwrap_or_else(|x| panic!("model {index}: {x}\n{}", describe(&s)));
     }
     let t = &e.totals;
-    let done = t.completed + t.other_exits + t.abandoned;
-    assert_eq!(t.arrivals, done + u64::from(e.wip()), "model {index}: entities are conserved");
+    let done = t.completed + t.other_exits + t.abandoned + t.merged;
+    assert_eq!(t.arrivals + t.copies, done + u64::from(e.wip()), "model {index}: entities are conserved");
 
     // Four more weeks: whoever is still blocked by then was never going to
     // move, and the engine must have said so. Overloaded networks stop when
-    // they pile up too many entities.
+    // they pile up too many entities or events.
     let from = e.now();
-    while !e.stopped() && e.wip() < 20_000 && e.step(from + 4.0 * WEEK) {}
+    let most = e.events + 300_000;
+    while !e.stopped() && e.wip() < 20_000 && e.events < most && e.step(from + 4.0 * WEEK) {}
     if let Some(d) = e.deadlock.take() {
         assert!(m.deadlock_risk && !d.nodes.is_empty(), "model {index}: {d:?}\n{}", describe(&s));
-        let served = |e: &Engine| d.nodes.iter().map(|n| e.acc[*n as usize].served).collect::<Vec<_>>();
-        let (before, stuck) = (served(&e), e.blocked_since());
+        // Other blocks may still get part of the units of a pool.
+        let places = |n: &&u32| matches!(s.nodes[**n as usize].kind, NodeKind::Queue(_) | NodeKind::Server(_));
+        let served = |e: &Engine| d.nodes.iter().filter(|n| places(n)).map(|n| e.acc[*n as usize].served).collect::<Vec<_>>();
+        let (before, stuck) = (served(&e), e.frozen());
         for _ in 0..20_000 {
             e.deadlock = None;
             e.step(1e9);
         }
-        assert_eq!(before, served(&e), "model {index}: not a real deadlock {d:?}\n{}", describe(&s));
-        assert!(stuck.iter().any(|b| e.blocked_since().contains(b)));
+        // The blocks of the ring may go on with others for a while, but only
+        // when there are blocks that keep units or displace entities.
+        assert!(rich || before == served(&e), "model {index}: not a real deadlock {d:?}\n{}", describe(&s));
+        let after: std::collections::HashSet<_> = e.whereabouts().into_iter().collect();
+        assert!(!stuck.is_empty() && stuck.iter().all(|s| after.contains(s)), "model {index}: they moved {d:?}\n{}", describe(&s));
         return true;
     }
     // With a long line outside, a holder may just be waiting for its turn.
-    if e.now() - from > WEEK && e.wip() < 300 {
+    // Priorities with preemption may postpone some entities forever.
+    let starves = s.nodes.iter().any(|n| matches!(&n.kind, NodeKind::Server(s) if s.priority_preemption));
+    if !starves && e.now() - from > WEEK && e.wip() < 300 {
         for (n, _, since) in e.blocked_since() {
             assert!(e.now() - since < WEEK, "model {index}: node {n} blocked since {since}\n{}", describe(&s));
         }
@@ -159,6 +201,12 @@ fn check(index: u64) -> bool {
 
 #[test]
 fn random_networks_stay_consistent() {
-    let locked = (0..400u64).into_par_iter().filter(|i| check(*i)).count();
+    let locked = (0..400u64).into_par_iter().filter(|i| check(*i, false)).count();
+    assert!(locked > 20, "only {locked} deadlocks: the generator lost its purpose");
+}
+
+#[test]
+fn random_networks_with_every_block_stay_consistent() {
+    let locked = (0..400u64).into_par_iter().filter(|i| check(*i, true)).count();
     assert!(locked > 20, "only {locked} deadlocks: the generator lost its purpose");
 }

@@ -119,16 +119,7 @@ fn apply(s: &mut Scenario, op: &EditOp, touched: &mut Touched) -> Result<(), Str
             s.nodes.retain(|n| &n.id != id);
             s.edges.retain(|e| &e.from != id && &e.to != id);
             for n in &mut s.nodes {
-                match &mut n.kind {
-                    NodeKind::Server(c) => c.resources.retain(|r| &r.pool_id != id),
-                    NodeKind::Queue(c) => {
-                        c.divert_to.take_if(|d| d == id);
-                        if let Some(r) = &mut c.reneging {
-                            r.divert_to.take_if(|d| d == id);
-                        }
-                    }
-                    _ => {}
-                }
+                n.kind.forget(id);
             }
         }
         EditOp::SetEdge { edge } => {
